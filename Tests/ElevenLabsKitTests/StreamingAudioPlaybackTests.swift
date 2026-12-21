@@ -148,7 +148,7 @@ struct StreamingAudioPlaybackTests {
         let probe = QueueProbe()
         let player = playback(probe.audio())
         let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             for value: UInt8 in 1...4 { sendPacket(value, to: player) }
             done.signal()
         }

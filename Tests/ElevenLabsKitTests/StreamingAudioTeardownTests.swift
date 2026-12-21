@@ -180,7 +180,7 @@ private final class TeardownProbe: @unchecked Sendable {
         defer { releaseParse.signal() }
         try #require(parsing.wait(timeout: .now() + 1) == .success)
 
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             _ = playback.stop(immediate: true)
             playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
             stopped.signal()
@@ -228,7 +228,7 @@ private final class TeardownProbe: @unchecked Sendable {
         try #require(waiting.wait(timeout: .now() + 1) == .success)
         #expect(returned.wait(timeout: .now() + 0.05) == .timedOut)
 
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             _ = playback.stop(immediate: true)
             playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
             stopped.signal()

@@ -327,7 +327,8 @@ final class StreamingAudioPlayback: @unchecked Sendable {
             }
 
             if currentBuffer == nil {
-                currentBuffer = takeBuffer()
+                guard let next = takeBuffer() else { return }
+                currentBuffer = next
             }
             guard !isTearingDown(), let buffer = currentBuffer else { return }
             let dest = buffer.pointee.mAudioData.advanced(by: currentBufferSize)
