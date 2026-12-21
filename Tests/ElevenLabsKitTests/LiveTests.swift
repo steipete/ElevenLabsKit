@@ -103,4 +103,24 @@ struct LiveTests {
         if format.hasPrefix("wav") { #expect(data.starts(with: "RIFF".utf8)) }
         if format.hasPrefix("opus") { #expect(data.starts(with: "OggS".utf8)) }
     }
+
+    @Test func `web socket`() async throws {
+        let voice = try await testVoiceId()
+        let request = ElevenLabsTTSRequest(text: "", modelId: "eleven_flash_v2_5", outputFormat: "pcm_16000", stability: 0.5, seed: 1, language: "en")
+        let input = AsyncThrowingStream<ElevenLabsTextChunk, Error>.makeStream()
+        var options = ElevenLabsSocketOptions()
+        options.syncAlignment = true
+        let audio = client.streamInput(voiceId: voice, request: request, input: input.stream, options: options)
+        input.continuation.yield(.init("Hello"))
+        input.continuation.yield(.init("there.", flush: true))
+        input.continuation.finish()
+        var bytes = 0
+        var aligned = false
+        for try await chunk in audio {
+            bytes += chunk.audio.count
+            aligned = aligned || chunk.alignment != nil || chunk.normalizedAlignment != nil
+        }
+        #expect(bytes > 0 && bytes.isMultiple(of: 2))
+        #expect(aligned)
+    }
 }

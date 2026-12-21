@@ -144,6 +144,10 @@ extension ElevenLabsTTSRequest {
     /// Supply the matching model from listModels() for current limits and capability checks.
     public func validate(for descriptor: ElevenLabsModel? = nil) throws {
         guard text.trimmed != nil else { throw ElevenLabsInvalidRequest("Missing synthesis text.") }
+        try validateOptions(for: descriptor)
+    }
+
+    func validateOptions(for descriptor: ElevenLabsModel?) throws {
         try validateOptions()
         if let descriptor {
             guard descriptor.modelId == (model ?? "eleven_multilingual_v2"), descriptor.canDoTextToSpeech else {
@@ -167,7 +171,7 @@ extension ElevenLabsTTSRequest {
         }
     }
 
-    func validateOptions() throws {
+    private func validateOptions() throws {
         if let speed, TalkTTSValidation.resolveSpeed(speed: speed, rateWPM: nil) == nil {
             throw ElevenLabsInvalidRequest("Speed must be 0.7...1.2.")
         }
