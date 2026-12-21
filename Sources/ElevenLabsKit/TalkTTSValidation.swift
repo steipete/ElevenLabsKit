@@ -6,13 +6,13 @@ public enum TalkTTSValidation: Sendable {
     public static func resolveSpeed(speed: Double?, rateWPM: Int?) -> Double? {
         let resolved = if let rateWPM, rateWPM > 0 { Double(rateWPM) / 175.0 } else { speed }
         guard let resolved else { return nil }
-        return resolved < 0.7 || resolved > 1.2 ? nil : resolved
+        return (0.7...1.2).contains(resolved) ? resolved : nil
     }
 
     /// Returns nil for values outside 0–1.
     public static func validatedUnit(_ value: Double?) -> Double? {
         guard let value else { return nil }
-        return value < 0 || value > 1 ? nil : value
+        return (0...1).contains(value) ? value : nil
     }
 
     /// Validates stability based on model semantics.
@@ -41,7 +41,7 @@ public enum TalkTTSValidation: Sendable {
         let trimmed = (outputFormat ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard trimmed.hasPrefix("pcm_") else { return nil }
         let parts = trimmed.split(separator: "_", maxSplits: 1)
-        guard parts.count == 2, let rate = Double(parts[1]), rate > 0 else { return nil }
+        guard parts.count == 2, let rate = Double(parts[1]), rate.isFinite, rate > 0 else { return nil }
         return rate
     }
 }
