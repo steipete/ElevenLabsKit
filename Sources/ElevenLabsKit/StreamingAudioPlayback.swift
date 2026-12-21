@@ -88,8 +88,7 @@ final class StreamingAudioPlayback: @unchecked Sendable {
     func append(_ data: Data) {
         guard !data.isEmpty else { return }
         scheduleParseWork { [weak self] in
-            guard let self, !isTearingDown() else { return }
-            guard let audioFileStream else { return }
+            guard let self, !isTearingDown(), let audioFileStream else { return }
             let status = data.withUnsafeBytes { bytes in
                 audio.fileStreamParseBytes(
                     audioFileStream,
@@ -275,9 +274,7 @@ final class StreamingAudioPlayback: @unchecked Sendable {
     }
 
     private func enqueueCurrentBuffer(flushOnly: Bool = false) {
-        guard !isTearingDown() else { return }
-        guard let audioQueue, let buffer = currentBuffer else { return }
-        guard currentBufferSize > 0 else { return }
+        guard !isTearingDown(), let audioQueue, let buffer = currentBuffer, currentBufferSize > 0 else { return }
 
         buffer.pointee.mAudioDataByteSize = UInt32(currentBufferSize)
         let packetCount = UInt32(currentPacketDescs.count)
@@ -287,13 +284,11 @@ final class StreamingAudioPlayback: @unchecked Sendable {
         }
         if status != noErr {
             logger.error("talk queue enqueue failed: \(status)")
-        } else {
-            if !startRequested {
-                startRequested = true
-                let startStatus = audio.queueStart(audioQueue, nil)
-                if startStatus != noErr {
-                    logger.error("talk queue start failed: \(startStatus)")
-                }
+        } else if !startRequested {
+            startRequested = true
+            let startStatus = audio.queueStart(audioQueue, nil)
+            if startStatus != noErr {
+                logger.error("talk queue start failed: \(startStatus)")
             }
         }
 
@@ -306,8 +301,7 @@ final class StreamingAudioPlayback: @unchecked Sendable {
             var next = availableBuffers.popLast()
             bufferLock.unlock()
             if next == nil {
-                guard !isTearingDown() else { return }
-                guard recordBufferWait() else { return }
+                guard !isTearingDown(), recordBufferWait() else { return }
                 bufferSemaphore.wait()
                 guard !isTearingDown() else { return }
                 bufferLock.lock()
@@ -342,8 +336,7 @@ final class StreamingAudioPlayback: @unchecked Sendable {
             currentBuffer = availableBuffers.popLast()
             bufferLock.unlock()
             if currentBuffer == nil {
-                guard !isTearingDown() else { return }
-                guard recordBufferWait() else { return }
+                guard !isTearingDown(), recordBufferWait() else { return }
                 bufferSemaphore.wait()
                 guard !isTearingDown() else { return }
                 bufferLock.lock()
@@ -479,8 +472,7 @@ func isRunningCallbackProc(
     inAQ _: AudioQueueRef,
     inID: AudioQueuePropertyID
 ) {
-    guard let inUserData else { return }
-    guard inID == kAudioQueueProperty_IsRunning else { return }
+    guard let inUserData, inID == kAudioQueueProperty_IsRunning else { return }
 
     let playback = Unmanaged<StreamingAudioPlayback>.fromOpaque(inUserData).takeUnretainedValue()
     playback.queueRunningChanged()

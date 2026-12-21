@@ -72,7 +72,7 @@ import Testing
         #expect(data == Data([0x01]))
     }
 
-    @Test func `hard timeout rejects invalid duration`() async throws {
+    @Test func `hard timeout rejects invalid duration`() async {
         let client = ElevenLabsTTSClient(apiKey: "k")
         await #expect(throws: Error.self) {
             _ = try await client.synthesizeWithHardTimeout(

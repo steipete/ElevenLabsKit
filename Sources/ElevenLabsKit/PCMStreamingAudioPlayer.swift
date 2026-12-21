@@ -113,8 +113,7 @@ public final class PCMStreamingAudioPlayer {
     private func enqueuePCM(_ data: Data, format: AVAudioFormat, generation: Int) async {
         guard !data.isEmpty else { return }
         let frameCount = data.count / MemoryLayout<Int16>.size
-        guard frameCount > 0 else { return }
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else {
+        guard frameCount > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else {
             return
         }
         buffer.frameLength = AVAudioFrameCount(frameCount)
