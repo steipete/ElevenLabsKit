@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Send partial text over a single-voice WebSocket and consume audio and character timings while more text arrives.
+
 - Discover models and their current limits, page and search v2 voices, inspect shared voices, settings, dictionaries, effects and subscription usage.
 - Support timestamped speech, stitching, pronunciation dictionaries, v4 clone strength, audio effects, three-letter languages and all 28 published output formats.
 - Expose request IDs, character costs, concurrency and structured API errors. Honor Retry-After on HTTP calls without replaying opened streams.

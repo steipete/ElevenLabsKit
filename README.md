@@ -91,6 +91,30 @@ Native WAV is fetch-only. Both HTTP streaming routes accept the 21 other formats
 
 Use `StreamingAudioPlayer.shared.play(stream:)` for MP3 and `PCMStreamingAudioPlayer.shared.play(stream:sampleRate:)` for mono 16-bit PCM. Get the rate from `TalkTTSValidation.pcmSampleRate(from:)`. A new session interrupts the previous session on that player. `stop()` returns the last playback timestamp when available. Check `finished` on the result. The examples buffer WAV for AVAudioPlayer. Use `--no-stream` with an explicit `wav_` format in the CLI. Save Opus and telephony formats without playback.
 
+### Sending partial text over WebSocket
+
+Use `streamInput` when text arrives a phrase at a time. For the [single-voice TTS socket](https://elevenlabs.io/docs/eleven-api/guides/how-to/websockets/realtime-tts), choose Flash or Multilingual v2. Use HTTP for the v3 and v4 families. The socket requires an HTTPS base URL and authenticates the WSS handshake with the same API key header.
+
+Continue the quick start with the following code.
+
+```swift
+let input = AsyncThrowingStream<ElevenLabsTextChunk, Error>.makeStream()
+let speech = ElevenLabsTTSRequest(text: "", modelId: "eleven_flash_v2_5", outputFormat: "pcm_16000")
+var options = ElevenLabsSocketOptions()
+options.syncAlignment = true
+let chunks = client.streamInput(voiceId: voiceId, request: speech, input: input.stream, options: options)
+input.continuation.yield(.init("Hello"))
+input.continuation.yield(.init("there.", flush: true))
+input.continuation.finish()
+for try await chunk in chunks {
+    print(chunk.audio.count, chunk.alignment?.characters.count ?? 0)
+}
+```
+
+Nonempty `request.text` is sent before the input stream. Each chunk ends in a space, added automatically if absent. Send complete words. A space keeps the connection alive. Use `flush` to force a generation or `tryTriggerGeneration` to request one when enough text is buffered. Finish input to signal the end and drain final audio. Chunk alignments use seconds relative to each chunk. Cancellation closes the socket. Interrupted sessions are never replayed.
+
+`ElevenLabsSocketOptions` accepts `autoMode`, `syncAlignment`, `enableSSMLParsing`, `inactivityTimeout` (1…180 seconds) and `chunkLengthSchedule` (50…500 characters per entry). Supply a version for each dictionary. Context, effects and clone overrides require HTTP. Server errors can throw `ElevenLabsSocketError`. Transport and decoding errors propagate.
+
 ### Errors and usage
 
 Set `client.onResponse` to receive `ElevenLabsResponseMetadata` per HTTP attempt, including `requestId`, `characterCost`, concurrency counts, rate-limit headers and `retryAfter` when present. For stitching, use a dedicated client copy per concurrent generation and consume the whole stream before reusing its ID.
@@ -139,6 +163,6 @@ swift test --package-path Examples/ElevenLabsKitCLI
 ./scripts/check-cli.sh
 ```
 
-Tests run offline by default. With `ELEVENLABS_API_KEY` set, `ELEVENLABS_LIVE_TESTS=1 swift test --filter LiveTests` uses credits for short clips and checks the public spec, account reads, models, audio effects, stitching, streams and alignment. Set `ELEVENLABS_VOICE_ID` to choose the test voice. The suite otherwise prefers a premade voice and falls back to the first listed voice. The key needs read access to voices, models, subscription and pronunciation dictionaries plus synthesis access. The tests never create or modify voices or dictionaries.
+Tests run offline by default. With `ELEVENLABS_API_KEY` set, `ELEVENLABS_LIVE_TESTS=1 swift test --filter LiveTests` uses credits for short clips and checks the public spec, account reads, models, audio effects, stitching, HTTP and WebSocket streams, and alignment. Set `ELEVENLABS_VOICE_ID` to choose the test voice. The suite otherwise prefers a premade voice and falls back to the first listed voice. The key needs read access to voices, models, subscription and pronunciation dictionaries plus synthesis access. The tests never create or modify voices or dictionaries.
 
 [MIT License](LICENSE).
