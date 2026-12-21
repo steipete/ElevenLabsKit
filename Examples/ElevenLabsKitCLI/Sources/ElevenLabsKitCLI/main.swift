@@ -41,13 +41,17 @@ struct ElevenLabsKitCLI {
             }
         case .speak:
             let text = try resolveText(from: args)
+            let outputFormat = resolveOutputFormat(from: args)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if args.play, let format = outputFormat, !format.isEmpty,
+               !["pcm_", "wav_", "mp3_"].contains(where: format.hasPrefix)
+            {
+                throw CLIError("Playback supports MP3, PCM and WAV. Use --no-play and --output for other formats.")
+            }
             let voiceId = try await resolveVoiceId(args: args, client: client)
-            let outputFormat = resolveOutputFormat(from: args)
             let request = ElevenLabsTTSRequest(
                 text: text,
                 modelId: args.modelId,
-                outputFormat: outputFormat,
-                latencyTier: args.latencyTier
+                outputFormat: outputFormat
             )
 
             let options = PlaybackOptions(voiceId: voiceId, play: args.play, outputPath: args.outputPath, metrics: args.metrics)
@@ -72,7 +76,6 @@ private struct CLIArguments {
     var voiceId: String?
     var modelId: String?
     var outputFormat: String?
-    var latencyTier: Int?
     var stream = true
     var play = true
     var metrics = false
@@ -106,7 +109,7 @@ private struct CLIArguments {
                 guard let tier = Int(value), (0...4).contains(tier) else {
                     throw CLIError("--latency-tier must be an integer from 0 to 4.")
                 }
-                parsed.latencyTier = tier
+                fputs("warning: --latency-tier is deprecated and ignored.\n", stderr)
             case "--stream":
                 parsed.stream = true
             case "--no-stream":
@@ -150,9 +153,9 @@ private struct CLIArguments {
         Options:
           --api-key <key>        API key (default: ELEVENLABS_API_KEY env)
           -v, --voice <id>       Voice ID (or ? to list voices)
-          --model-id <id>        Model ID (default: eleven_v3)
-          --format <format>      Output format (pcm_44100, mp3_44100_128, ...)
-          --latency-tier <n>     Optimize streaming latency (0-4)
+          --model-id <id>        Model ID (default: service choice)
+          --format <format>      Output format (e.g. pcm_24000, wav_24000, mp3_44100_128)
+          --latency-tier <n>     Deprecated, ignored (0-4)
           --stream / --no-stream Stream audio (default: --stream)
           --play / --no-play     Play audio (default: --play)
           --metrics              Print timing + byte metrics to stderr
@@ -163,9 +166,8 @@ private struct CLIArguments {
           --limit <n>            Limit number of voices (non-negative integer)
 
         Examples:
-          ELEVENLABS_API_KEY=... ElevenLabsKitCLI "Hello"
-          ElevenLabsKitCLI speak -v <voice-id> --format mp3_44100_128 "Hello"
-          ElevenLabsKitCLI voices --search english --limit 10
+          ElevenLabsKitCLI --no-play -o speech.mp3 "Hello"
+          ElevenLabsKitCLI voices --limit 10
         """
         print(text)
     }
@@ -261,6 +263,11 @@ private func fetchAndMaybePlay(
     if let outputPath = options.outputPath {
         try FileSink.save(data, path: outputPath, format: request.outputFormat)
     }
+    if options.metrics {
+        let bytes = data.count
+        let message = String(format: "fetch_request_seconds=%.2f bytes=%d", requestSeconds, bytes)
+        fputs("\(message)\n", stderr)
+    }
     guard options.play else { return }
 
     let normalizedOutput = request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -277,12 +284,6 @@ private func fetchAndMaybePlay(
         try await playAudioStream(stream, pcmRate: rate)
     case .wav, .mp3:
         try await playWithAVAudioPlayer(data)
-    }
-
-    if options.metrics {
-        let bytes = data.count
-        let message = String(format: "fetch_request_seconds=%.2f bytes=%d", requestSeconds, bytes)
-        fputs("\(message)\n", stderr)
     }
 }
 

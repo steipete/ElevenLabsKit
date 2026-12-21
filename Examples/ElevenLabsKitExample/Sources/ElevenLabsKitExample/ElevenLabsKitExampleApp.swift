@@ -300,6 +300,15 @@ private struct ContentView: View {
     }
 
     private func synthesizeAndPlay() async {
+        let format = outputFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard format.isEmpty || ["pcm_", "wav_", "mp3_"].contains(where: format.hasPrefix) else {
+            status = "Playback supports MP3, PCM and WAV."
+            return
+        }
+        guard latencyTierText.isEmpty else {
+            status = "Latency tiers are deprecated. Clear the field and select a low-latency model."
+            return
+        }
         switch requestMode {
         case .streaming:
             await streamAndPlay()
@@ -309,19 +318,23 @@ private struct ContentView: View {
     }
 
     private func makeRequest(outputFormat normalizedOutput: String) -> ElevenLabsTTSRequest {
-        ElevenLabsTTSRequest(
+        let model = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isV4 = ["eleven_v4", "eleven_v4_turbo"].contains(model)
+        let isFlash = model == "eleven_flash_v2" || model == "eleven_flash_v2_5"
+        let supportsStyle = !isV4 && !isFlash && model != "eleven_v3" && model != "eleven_v3_conversational"
+        let supportsBoost = !isV4 && !isFlash && model != "eleven_v3"
+        return ElevenLabsTTSRequest(
             text: text,
             modelId: modelId,
             outputFormat: normalizedOutput,
-            speed: TalkTTSValidation.resolveSpeed(speed: parse(speedText), rateWPM: nil),
+            speed: isV4 ? nil : TalkTTSValidation.resolveSpeed(speed: parse(speedText), rateWPM: nil),
             stability: TalkTTSValidation.validatedStability(parse(stabilityText), modelId: modelId),
             similarity: TalkTTSValidation.validatedUnit(parse(similarityText)),
-            style: TalkTTSValidation.validatedUnit(parse(styleText)),
-            speakerBoost: speakerBoost,
+            style: supportsStyle ? TalkTTSValidation.validatedUnit(parse(styleText)) : nil,
+            speakerBoost: supportsBoost ? speakerBoost : nil,
             seed: parse(seedText),
             normalize: normalizeOption.requestValue,
-            language: ElevenLabsTTSClient.validatedLanguage(languageText),
-            latencyTier: TalkTTSValidation.validatedLatencyTier(parse(latencyTierText))
+            language: languageText.isEmpty || model == "eleven_multilingual_v2" ? nil : languageText
         )
     }
 
@@ -461,7 +474,7 @@ private struct ContentView: View {
         let message = error.localizedDescription
         if message.contains("output_format_not_allowed"), outputFormat.lowercased().hasPrefix("pcm_") {
             outputFormat = "mp3_44100_128"
-            status = "PCM requires Pro. Switched to mp3_44100_128."
+            status = "This PCM format is unavailable. Switched to mp3_44100_128."
             return
         }
         status = "Error: \(message)"

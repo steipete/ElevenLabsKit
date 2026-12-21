@@ -1,74 +1,5 @@
 import Foundation
 
-/// A voice descriptor returned by the ElevenLabs voices endpoint.
-public struct ElevenLabsVoice: Decodable, Sendable {
-    /// Unique voice identifier.
-    public let voiceId: String
-    /// Human-readable voice name.
-    public let name: String?
-
-    enum CodingKeys: String, CodingKey {
-        case voiceId = "voice_id"
-        case name
-    }
-}
-
-/// Request payload for text-to-speech synthesis.
-public struct ElevenLabsTTSRequest: Sendable {
-    /// Text to synthesize.
-    public var text: String
-    /// Model ID (e.g. `eleven_v3`).
-    public var modelId: String?
-    /// Output format (e.g. `mp3_44100_128`, `pcm_44100`).
-    public var outputFormat: String?
-    /// Speed multiplier (0.7–1.2).
-    public var speed: Double?
-    /// Stability control (0–1). v3 supports 0, 0.5, 1.
-    public var stability: Double?
-    /// Similarity boost (0–1).
-    public var similarity: Double?
-    /// Style amount (0–1).
-    public var style: Double?
-    /// Toggle speaker boost (model dependent).
-    public var speakerBoost: Bool?
-    /// Optional seed for repeatability.
-    public var seed: UInt32?
-    /// Text normalization mode (`auto`, `on`, `off`).
-    public var normalize: String?
-    /// Language code (ISO 639-1).
-    public var language: String?
-    /// Streaming latency tier (0–4).
-    public var latencyTier: Int?
-
-    public init(
-        text: String,
-        modelId: String? = nil,
-        outputFormat: String? = nil,
-        speed: Double? = nil,
-        stability: Double? = nil,
-        similarity: Double? = nil,
-        style: Double? = nil,
-        speakerBoost: Bool? = nil,
-        seed: UInt32? = nil,
-        normalize: String? = nil,
-        language: String? = nil,
-        latencyTier: Int? = nil
-    ) {
-        self.text = text
-        self.modelId = modelId
-        self.outputFormat = outputFormat
-        self.speed = speed
-        self.stability = stability
-        self.similarity = similarity
-        self.style = style
-        self.speakerBoost = speakerBoost
-        self.seed = seed
-        self.normalize = normalize
-        self.language = language
-        self.latencyTier = latencyTier
-    }
-}
-
 /// HTTP client for ElevenLabs text-to-speech endpoints.
 public struct ElevenLabsTTSClient: Sendable {
     /// API key for authentication.
@@ -80,7 +11,12 @@ public struct ElevenLabsTTSClient: Sendable {
     /// Base URL for the API (defaults to `https://api.elevenlabs.io`).
     public var baseUrl: URL
 
-    private let urlSession: URLSession
+    /// Set from listModels() to enforce current limits without an extra request per utterance.
+    public var models: [ElevenLabsModel] = []
+    /// Called once per HTTP response, including failed attempts.
+    public var onResponse: (@Sendable (ElevenLabsResponseMetadata) -> Void)?
+
+    let urlSession: URLSession
     private let sleep: @Sendable (TimeInterval) async -> Void
 
     public init(
@@ -137,241 +73,168 @@ public struct ElevenLabsTTSClient: Sendable {
         }
     }
 
-    /// Synthesizes speech and returns the full audio payload.
     public func synthesize(voiceId: String, request: ElevenLabsTTSRequest) async throws -> Data {
-        let req = try synthesisRequest(voiceId: voiceId, request: request, streaming: false)
-        var delays = [0.25, 0.75].makeIterator()
+        try await fetch(synthesisRequest(voiceId, request), audio: true)
+    }
 
-        while true {
-            let data: Data
-            let response: URLResponse
-            do {
-                (data, response) = try await urlSession.data(for: req)
-            } catch {
-                let transport = error as NSError
-                guard !Task.isCancelled, !(error is CancellationError), transport.domain == NSURLErrorDomain,
-                      transport.code != NSURLErrorCancelled, let delay = delays.next()
-                else { throw error }
-                await sleep(delay)
-                try Task.checkCancellation()
-                continue
-            }
+    public func synthesizeWithTimestamps(voiceId: String, request: ElevenLabsTTSRequest) async throws -> ElevenLabsTimedAudio {
+        let data = try await fetch(synthesisRequest(voiceId, request, timestamps: true), audio: false)
+        return try JSONDecoder().decode(ElevenLabsTimedAudio.self, from: data)
+    }
 
-            guard let http = response as? HTTPURLResponse else { return data }
-            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "unknown").lowercased()
-            if http.statusCode == 429 || http.statusCode >= 500 {
-                guard let delay = delays.next() else {
-                    throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
-                        NSLocalizedDescriptionKey: "ElevenLabs retryable failure: \(http.statusCode) ct=\(contentType) \(Self.truncatedErrorBody(data))"
-                    ])
+    public func streamSynthesize(voiceId: String, request: ElevenLabsTTSRequest) -> AsyncThrowingStream<Data, Error> {
+        stream { continuation in
+            let bytes = try await openStream(synthesisRequest(voiceId, request, streaming: true), audio: true)
+            var buffer = Data()
+            for try await byte in bytes {
+                buffer.append(byte)
+                if buffer.count == 2048 {
+                    try Task.checkCancellation()
+                    continuation.yield(buffer)
+                    buffer.removeAll(keepingCapacity: true)
                 }
-                let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 0
-                await sleep(max(delay, retryAfter))
-                try Task.checkCancellation()
-                continue
             }
-            if http.statusCode >= 400 {
-                throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
-                    NSLocalizedDescriptionKey: "ElevenLabs failed: \(http.statusCode) ct=\(contentType) \(Self.truncatedErrorBody(data))"
-                ])
-            }
-            guard Self.isAudioContentType(contentType, outputFormat: request.outputFormat) else {
-                throw NSError(domain: "ElevenLabsTTS", code: 415, userInfo: [
-                    NSLocalizedDescriptionKey: "ElevenLabs returned non-audio ct=\(contentType) \(Self.truncatedErrorBody(data))"
-                ])
-            }
-            return data
+            if !buffer.isEmpty { continuation.yield(buffer) }
         }
     }
 
-    /// Synthesizes speech as a byte stream. Yields audio chunks as they arrive.
-    public func streamSynthesize(
-        voiceId: String,
-        request: ElevenLabsTTSRequest
-    ) -> AsyncThrowingStream<Data, Error> {
+    public func streamSynthesizeWithTimestamps(
+        voiceId: String, request: ElevenLabsTTSRequest
+    ) -> AsyncThrowingStream<ElevenLabsTimedAudio, Error> {
+        stream { continuation in
+            let req = try synthesisRequest(voiceId, request, streaming: true, timestamps: true)
+            let bytes = try await openStream(req, audio: false)
+            for try await line in bytes.lines where !line.isEmpty {
+                try Task.checkCancellation()
+                try continuation.yield(JSONDecoder().decode(ElevenLabsTimedAudio.self, from: Data(line.utf8)))
+            }
+        }
+    }
+
+    func stream<T: Sendable>(
+        _ produce: @escaping @Sendable (AsyncThrowingStream<T, Error>.Continuation) async throws -> Void
+    ) -> AsyncThrowingStream<T, Error> {
         AsyncThrowingStream { continuation in
-            let chunkSize = 2048
             let task = Task {
                 do {
-                    let req = try synthesisRequest(voiceId: voiceId, request: request, streaming: true)
-                    let (bytes, response) = try await urlSession.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw NSError(domain: "ElevenLabsTTS", code: 1, userInfo: [
-                            NSLocalizedDescriptionKey: "ElevenLabs invalid response"
-                        ])
-                    }
-
-                    let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "unknown").lowercased()
-                    if http.statusCode >= 400 {
-                        let message = try await Self.readErrorBody(bytes: bytes)
-                        throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
-                            NSLocalizedDescriptionKey: "ElevenLabs failed: \(http.statusCode) ct=\(contentType) \(message)"
-                        ])
-                    }
-                    if !Self.isAudioContentType(contentType, outputFormat: request.outputFormat) {
-                        let message = try await Self.readErrorBody(bytes: bytes)
-                        throw NSError(domain: "ElevenLabsTTS", code: 415, userInfo: [
-                            NSLocalizedDescriptionKey: "ElevenLabs returned non-audio ct=\(contentType) \(message)"
-                        ])
-                    }
-
-                    var buffer = Data()
-                    buffer.reserveCapacity(chunkSize)
-                    for try await byte in bytes {
-                        buffer.append(byte)
-                        if buffer.count >= chunkSize {
-                            continuation.yield(buffer)
-                            buffer.removeAll(keepingCapacity: true)
-                        }
-                    }
-                    if !buffer.isEmpty {
-                        continuation.yield(buffer)
-                    }
+                    try await produce(continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
-
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
-    /// Lists available voices for the account.
-    public func listVoices() async throws -> [ElevenLabsVoice] {
-        var url = baseUrl
-        url.appendPathComponent("v1")
-        url.appendPathComponent("voices")
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = listVoicesTimeoutSeconds
-        req.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-
-        let (data, response) = try await urlSession.data(for: req)
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            let message = Self.truncatedErrorBody(data)
-            throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
-                NSLocalizedDescriptionKey: "ElevenLabs voices failed: \(http.statusCode) \(message)"
-            ])
+    func checkedVoiceId(_ voiceId: String) throws -> String {
+        guard let id = voiceId.trimmed, !id.contains("/"), id != ".", id != ".." else {
+            throw ElevenLabsInvalidRequest("Invalid voice ID.")
         }
-
-        struct VoicesResponse: Decodable { let voices: [ElevenLabsVoice] }
-        return try JSONDecoder().decode(VoicesResponse.self, from: data).voices
+        return id
     }
 
-    /// Validates a supported output format string.
-    public static func validatedOutputFormat(_ value: String?) -> String? {
-        let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("mp3_") || trimmed.hasPrefix("pcm_") else { return nil }
-        return trimmed
-    }
-
-    /// Validates a 2-letter language code.
-    public static func validatedLanguage(_ value: String?) -> String? {
-        let normalized = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard normalized.count == 2, normalized.allSatisfy({ $0 >= "a" && $0 <= "z" }) else { return nil }
-        return normalized
-    }
-
-    /// Validates a normalize option (`auto`, `on`, `off`).
-    public static func validatedNormalize(_ value: String?) -> String? {
-        let normalized = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["auto", "on", "off"].contains(normalized) else { return nil }
-        return normalized
-    }
-
-    static func buildPayload(_ request: ElevenLabsTTSRequest) -> [String: Any] {
-        var payload: [String: Any] = ["text": request.text]
-        if let modelId = request.modelId?.trimmingCharacters(in: .whitespacesAndNewlines), !modelId.isEmpty {
-            payload["model_id"] = modelId
-        }
-        payload["seed"] = request.seed
-        payload["apply_text_normalization"] = request.normalize
-        payload["language_code"] = request.language
-
-        var voiceSettings: [String: Any] = [:]
-        voiceSettings["speed"] = request.speed
-        voiceSettings["stability"] = request.stability
-        voiceSettings["similarity_boost"] = request.similarity
-        voiceSettings["style"] = request.style
-        voiceSettings["use_speaker_boost"] = request.speakerBoost
-        if !voiceSettings.isEmpty {
-            payload["voice_settings"] = voiceSettings
-        }
-        return payload
-    }
-
-    private static func truncatedErrorBody(_ data: Data) -> String {
-        let raw = String(data: data.prefix(4096), encoding: .utf8) ?? "unknown"
-        return raw.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-    }
-
-    private func synthesisRequest(voiceId: String, request: ElevenLabsTTSRequest, streaming: Bool) throws -> URLRequest {
-        var url = baseUrl
-        url.appendPathComponent("v1")
-        url.appendPathComponent("text-to-speech")
-        url.appendPathComponent(voiceId)
-        if streaming {
-            url.appendPathComponent("stream")
-        }
-
-        if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            var items = components.queryItems ?? []
-            if let format = request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines), !format.isEmpty {
-                items.append(URLQueryItem(name: "output_format", value: format))
-            }
-            if streaming, let tier = request.latencyTier {
-                items.append(URLQueryItem(name: "optimize_streaming_latency", value: String(tier)))
-            }
-            components.queryItems = items.isEmpty ? nil : items
+    func httpRequest(_ path: String, query: [URLQueryItem]) -> URLRequest {
+        var url = baseUrl.appendingPathComponent(path)
+        let items = query.filter { $0.value != nil }
+        if !items.isEmpty, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.queryItems = (components.queryItems ?? []) + items
+            // Form-style decoders treat a literal plus in a cursor as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             url = components.url ?? url
         }
-
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.httpBody = try JSONSerialization.data(withJSONObject: Self.buildPayload(request))
         req.timeoutInterval = requestTimeoutSeconds
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-        // Only non-streaming requests default to MPEG when no format is specified.
-        let accept = Self.acceptHeader(for: request.outputFormat) ?? (streaming ? nil : "audio/mpeg")
+        return req
+    }
+
+    func synthesisRequest(
+        _ voiceId: String, _ request: ElevenLabsTTSRequest, streaming: Bool = false, timestamps: Bool = false
+    ) throws -> URLRequest {
+        let descriptor = models.first { $0.modelId == (request.model ?? "eleven_multilingual_v2") }
+        try request.validate(for: descriptor)
+        var path = try "v1/text-to-speech/\(checkedVoiceId(voiceId))"
+        if streaming {
+            try request.validateStreamingFormat()
+            path += "/stream"
+        }
+        if timestamps { path += "/with-timestamps" }
+        let query: [URLQueryItem] = [
+            .init(name: "output_format", value: request.format),
+            .init(name: "enable_logging", value: request.enableLogging.map(String.init))
+        ]
+        var req = httpRequest(path, query: query)
+        req.httpMethod = "POST"
+        req.httpBody = try request.body()
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let accept: String? = switch request.format?.split(separator: "_").first {
+        case _ where timestamps: "application/json"
+        case "pcm": "audio/pcm"
+        case "mp3": "audio/mpeg"
+        case nil: streaming ? nil : "audio/mpeg"
+        default: nil // Let the service choose the container for other codecs.
+        }
         req.setValue(accept, forHTTPHeaderField: "Accept")
         return req
     }
 
-    private static func acceptHeader(for outputFormat: String?) -> String? {
-        let normalized = (outputFormat ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized.hasPrefix("pcm_") {
-            return "audio/pcm"
-        }
-        if normalized.hasPrefix("mp3_") {
-            return "audio/mpeg"
+    private func validate(_ response: URLResponse, audio: Bool) throws -> (HTTPURLResponse, Int)? {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        onResponse?(ElevenLabsResponseMetadata(http))
+        guard (200..<300).contains(http.statusCode) else { return (http, http.statusCode) }
+        let mime = http.mimeType?.lowercased() ?? ""
+        if audio, !mime.hasPrefix("audio/"), mime != "application/octet-stream", mime != "application/ogg" {
+            return (http, 415)
         }
         return nil
     }
 
-    private static func isAudioContentType(_ contentType: String, outputFormat: String?) -> Bool {
-        if contentType.contains("audio") {
-            return true
+    func fetch(_ request: URLRequest, audio: Bool) async throws -> Data {
+        // Preserve the original full-audio retry contract. New synthesis calls avoid ambiguous replays.
+        try await retry(replayTransport: request.httpMethod == "GET" || audio) {
+            let (data, response) = try await urlSession.data(for: request)
+            if let (http, status) = try validate(response, audio: audio) {
+                throw ElevenLabsAPIError(http, body: data, status: status)
+            }
+            return data
         }
-        let normalized = (outputFormat ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized.hasPrefix("pcm_"), contentType.contains("octet-stream") {
-            return true
-        }
-        return false
     }
 
-    private static func readErrorBody(bytes: URLSession.AsyncBytes) async throws -> String {
-        var data = Data()
-        for try await byte in bytes {
-            data.append(byte)
-            if data.count >= 4096 {
-                break
+    /// Never replay a partially consumed stream.
+    private func openStream(_ request: URLRequest, audio: Bool) async throws -> URLSession.AsyncBytes {
+        try await retry(replayTransport: false) {
+            let (bytes, response) = try await urlSession.bytes(for: request)
+            if let (http, status) = try validate(response, audio: audio) {
+                var data = Data()
+                for try await byte in bytes.prefix(4096) { data.append(byte) }
+                throw ElevenLabsAPIError(http, body: data, status: status)
+            }
+            return bytes
+        }
+    }
+
+    private func retry<T>(replayTransport: Bool, _ attempt: () async throws -> T) async throws -> T {
+        var delays = [0.25, 0.75].makeIterator()
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await attempt()
+            } catch {
+                guard !Task.isCancelled, let delay = delays.next() else { throw error }
+                if let failure = error as? ElevenLabsAPIError,
+                   failure.errorCode == 429 || (500...599).contains(failure.errorCode)
+                {
+                    await sleep(max(delay, failure.metadata.retryAfter ?? 0))
+                } else if replayTransport, let transport = error as? URLError,
+                          [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                           .dnsLookupFailed, .notConnectedToInternet].contains(transport.code)
+                {
+                    await sleep(delay)
+                } else {
+                    throw error
+                }
             }
         }
-        return truncatedErrorBody(data)
     }
 }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Discover models and their current limits, page and search v2 voices, inspect shared voices, settings, dictionaries, effects and subscription usage.
+- Support timestamped speech, stitching, pronunciation dictionaries, v4 clone strength, audio effects, three-letter languages and all 28 published output formats.
+- Expose request IDs, character costs, concurrency and structured API errors. Honor Retry-After on HTTP calls without replaying opened streams.
+- Stop sending deprecated latency optimization. Keep the Swift option and CLI flag for compatibility, correct CLI model help and report fetch metrics with playback disabled.
+
 - Keep MP3 packets in order when all queue buffers are busy and finish failed playback when Audio Queue cannot return a buffer. The CLI reports failed playback (#9, #13). Thanks @SebTardif.
 - Schedule PCM before starting playback and wait for every buffer to play through the output device (#10). Thanks @SebTardif.
 - Respect requested PCM when a sample resembles an MP3 frame and write a WAV container for fetched or streamed PCM saved to a .wav file. Play WAV responses at their declared sample rate (#11, #12). Thanks @SebTardif.

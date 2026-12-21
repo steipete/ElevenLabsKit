@@ -7,7 +7,7 @@ import Testing
     private let request = ElevenLabsTTSRequest(text: "hi")
     private let sleeps = OSAllocatedUnfairLock(initialState: [TimeInterval]())
 
-    private func client(_ stubs: URLProtocolStub.Stub...) throws -> ElevenLabsTTSClient {
+    func client(_ stubs: URLProtocolStub.Stub...) throws -> ElevenLabsTTSClient {
         try ElevenLabsTTSClient(
             apiKey: "fixture",
             baseUrl: #require(URL(string: "https://example.invalid")),
@@ -85,10 +85,11 @@ import Testing
         let body = Data(#"{"voices":[{"voice_id":"v1","name":"A"},{"voice_id":"v2"}]}"#.utf8)
         let voices = try await client(.http(200, body, type: "application/json")).listVoices()
         #expect(voices.map(\.voiceId) == ["v1", "v2"])
+        #expect(URLProtocolStub.requests.first?.url?.path == "/v2/voices")
         #expect(voices.map(\.name) == ["A", nil])
     }
 
-    @Test func `streaming sets the format and latency and preserves all bytes`() async throws {
+    @Test func `streaming omits deprecated latency and preserves all bytes`() async throws {
         let data = Data(repeating: 0x7F, count: 10000)
         let client = try client(.http(200, data))
         let request = ElevenLabsTTSRequest(text: "hi", outputFormat: "mp3_44100_128", latencyTier: 4)
@@ -97,7 +98,7 @@ import Testing
             chunks.append(chunk)
         }
         let sent = try #require(URLProtocolStub.requests.first)
-        #expect(sent.url?.absoluteString == "https://example.invalid/v1/text-to-speech/voice/stream?output_format=mp3_44100_128&optimize_streaming_latency=4")
+        #expect(sent.url?.absoluteString == "https://example.invalid/v1/text-to-speech/voice/stream?output_format=mp3_44100_128")
         #expect(sent.value(forHTTPHeaderField: "Accept") == "audio/mpeg")
         #expect(chunks.map(\.count) == [2048, 2048, 2048, 2048, 1808])
         #expect(Data(chunks.joined()) == data)
@@ -109,5 +110,18 @@ import Testing
         #expect(try await stream.first { _ in true } == Data([1]))
         let sent = try #require(URLProtocolStub.requests.first)
         #expect(sent.value(forHTTPHeaderField: "Accept") == nil)
+    }
+
+    @Test func `lost connection does not replay new synthesis calls`() async throws {
+        let api = try client(.failure(.networkConnectionLost), .failure(.timedOut), .failure(.timedOut))
+        await #expect(throws: URLError.self) {
+            for try await _ in api.streamSynthesize(voiceId: "v", request: request) {}
+        }
+        await #expect(throws: URLError.self) {
+            for try await _ in api.streamSynthesizeWithTimestamps(voiceId: "v", request: request) {}
+        }
+        await #expect(throws: URLError.self) { try await api.synthesizeWithTimestamps(voiceId: "v", request: request) }
+        #expect(URLProtocolStub.requests.count == 3)
+        #expect(sleeps.withLock { $0.isEmpty })
     }
 }
