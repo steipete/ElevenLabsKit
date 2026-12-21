@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+- Keep MP3 packets in order when all queue buffers are busy and finish failed playback when Audio Queue cannot return a buffer. The CLI reports failed playback (#9, #13). Thanks @SebTardif.
+- Schedule PCM before starting playback and wait for every buffer to play through the output device (#10). Thanks @SebTardif.
+- Respect requested PCM when a sample resembles an MP3 frame and write a WAV container for fetched or streamed PCM saved to a .wav file. Play WAV responses at their declared sample rate (#11, #12). Thanks @SebTardif.
 - Pin CI and local lint tooling to checksum-verified SwiftFormat 0.64.8 and SwiftLint 0.65.1 so upstream rule changes cannot break unchanged code.
-
 - Run CI and release verification on Xcode 27, preserving Swift 6.3 and macOS 15 minimums and honoring the selected Xcode in the local release helper.
 
 ## 0.1.3 — 2026-09-13

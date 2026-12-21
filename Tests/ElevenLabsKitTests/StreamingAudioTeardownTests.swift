@@ -20,6 +20,7 @@ private final class TeardownProbe: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let buffers = QueueBuffers()
     private var closes = 0
     private var parsing = false
     private var inCallback = false
@@ -81,7 +82,9 @@ private final class TeardownProbe: @unchecked Sendable {
             return noErr
         }
         audio.queueAddPropertyListener = { _, _, _, _ in noErr }
-        audio.queueAllocateBuffer = { _, _, buffer in buffer.pointee = nil; return noErr }
+        audio.queueAllocateBuffer = { _, size, buffer in buffer.pointee = self.buffers.allocate(size); return noErr }
+        audio.queueEnqueueBuffer = { _, _, _, _ in noErr }
+        audio.queueStart = { _, _ in noErr }
         audio.queueStop = { _, _ in self.stop(); return noErr }
         audio.queueDispose = { _, _ in self.dispose(); return noErr }
         audio.queueGetCurrentTime = { _, _, timestamp, _ in timestamp.pointee.mSampleTime = 0; return noErr }
@@ -177,7 +180,7 @@ private final class TeardownProbe: @unchecked Sendable {
         defer { releaseParse.signal() }
         try #require(parsing.wait(timeout: .now() + 1) == .success)
 
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             _ = playback.stop(immediate: true)
             playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
             stopped.signal()
@@ -196,6 +199,7 @@ private final class TeardownProbe: @unchecked Sendable {
     @Test func `immediate stop wakes a parser waiting for an audio buffer`() throws {
         let probe = TeardownProbe()
         let waiting = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
         let closed = DispatchSemaphore(value: 0)
         var audio = probe.audio()
@@ -210,6 +214,7 @@ private final class TeardownProbe: @unchecked Sendable {
                 playback.handlePackets(numberBytes: count, numberPackets: 1, inputData: data, packetDescriptions: nil)
             }
             probe.setParsing(false)
+            returned.signal()
             return noErr
         }
         audio.fileStreamClose = { _ in _ = probe.close(); closed.signal(); return noErr }
@@ -218,11 +223,12 @@ private final class TeardownProbe: @unchecked Sendable {
         var format = AudioStreamBasicDescription()
         format.mSampleRate = 44100
         playback.setupQueueIfNeeded(format)
-        playback.append(Data([0]))
+        playback.append(Data(repeating: 1, count: 32768))
         defer { playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil)) }
         try #require(waiting.wait(timeout: .now() + 1) == .success)
+        #expect(returned.wait(timeout: .now() + 0.05) == .timedOut)
 
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             _ = playback.stop(immediate: true)
             playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
             stopped.signal()
@@ -250,6 +256,8 @@ private final class TeardownProbe: @unchecked Sendable {
         var format = AudioStreamBasicDescription()
         format.mSampleRate = 44100
         playback.setupQueueIfNeeded(format)
+        var byte: UInt8 = 1
+        playback.handlePackets(numberBytes: 1, numberPackets: 1, inputData: &byte, packetDescriptions: nil)
         playback.finishInput()
 
         try #require(closed.wait(timeout: .now() + 1) == .success)

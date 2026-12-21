@@ -68,7 +68,8 @@ let result = await PCMStreamingAudioPlayer.shared.play(stream: stream, sampleRat
 ```
 
 Call `stop()` on either player to interrupt playback and receive its last timestamp when available.
-For MP3 streams, stopping cancels pending parsing and completes cleanup after any active parser call returns. The playback result is delivered after the native audio queue and parser are disposed.
+PCM playback completes after the last buffer plays through the output device. Both examples honor a requested PCM format when the first sample resembles an MP3 frame. When the response is already a WAV file, the examples buffer the complete container for AVAudioPlayer so it reads the sample rate and chunk boundaries from the file.
+MP3 playback waits for a free queue buffer without dropping packets. If the queue cannot start, accept a buffer, or allocate any buffers, playback returns `finished == false`. Stopping cancels pending parsing and completes cleanup after any active parser call returns. The playback result is delivered after the native audio queue and parser are disposed.
 
 ## Request validation
 
@@ -94,6 +95,8 @@ swift run ElevenLabsKitCLI --help
 Speech and voice-list commands require `ELEVENLABS_API_KEY` or `--api-key`.
 `--limit` accepts non-negative integers (zero lists no voices), and `--latency-tier` accepts integers from `0` through `4`. Invalid numeric options fail before any API request.
 
+If requested playback fails, the CLI exits with an error. For a WAV file, run `swift run ElevenLabsKitCLI --no-play -o speech.wav "Hello"` from the CLI package. A `.wav` path defaults to 44.1 kHz, 16-bit mono PCM. Both streaming and `--no-stream` add a WAV header to raw PCM and preserve existing WAV files. If the input ends halfway through a 16-bit sample, the command fails and streamed WAV files retain only complete samples. Use `--format pcm_44100 -o speech.pcm` to save raw samples.
+
 ## Development
 
 On macOS, install the same checksum-verified SwiftFormat 0.64.8 and SwiftLint 0.65.1 used by CI. Versions and archive checksums live in `scripts/install-linters.sh`; update them together after validating both lint configurations.
@@ -105,7 +108,7 @@ swift test
 swiftformat Sources Tests Examples --lint
 swiftlint lint --strict --config .swiftlint.yml
 (cd Examples/ElevenLabsKitExample && swift build)
-(cd Examples/ElevenLabsKitCLI && swift build)
+(cd Examples/ElevenLabsKitCLI && swift build && swift test)
 ./scripts/check-cli.sh
 ```
 

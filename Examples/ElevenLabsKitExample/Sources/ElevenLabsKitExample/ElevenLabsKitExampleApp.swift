@@ -1,5 +1,5 @@
 import AVFoundation
-import ElevenLabsKit
+@_spi(Examples) import ElevenLabsKit
 import SwiftUI
 
 #if os(macOS)
@@ -346,11 +346,10 @@ private struct ContentView: View {
             }
             streamTTFBSeconds = seconds(from: clock, since: start)
 
-            let detected = AudioKind.detect(from: firstChunk, requestedOutput: normalizedOutput)
+            let detected = AudioPayloadKind.detect(from: firstChunk, requestedOutput: normalizedOutput)
             let replayStream = makeReplayStream(
                 iterator: iterator,
                 firstChunk: firstChunk,
-                stripWavHeader: detected == .wav,
                 onStreamFinished: { [clock, start] in
                     Task { @MainActor in
                         streamDownloadSeconds = seconds(from: clock, since: start)
@@ -359,7 +358,14 @@ private struct ContentView: View {
             )
 
             switch detected {
-            case .pcm, .wav:
+            case .wav:
+                var data = Data()
+                for try await chunk in replayStream { data.append(chunk) }
+                guard isWorking else { return }
+                audioPlayer = try AVAudioPlayer(data: data)
+                status = audioPlayer?.play() == true ? "Playing (WAV)" : "Playback failed"
+                return
+            case .pcm:
                 guard let sampleRate = TalkTTSValidation.pcmSampleRate(from: normalizedOutput) else {
                     status = "Invalid PCM output format"
                     return
@@ -406,7 +412,7 @@ private struct ContentView: View {
             let data = try await client.synthesize(voiceId: voiceId, request: request)
             fetchRequestSeconds = seconds(from: clock, since: start)
 
-            let detected = AudioKind.detect(from: data, requestedOutput: normalizedOutput)
+            let detected = AudioPayloadKind.detect(from: data, requestedOutput: normalizedOutput)
 
             switch detected {
             case .pcm:
@@ -486,39 +492,6 @@ private struct ContentView: View {
     }
 }
 
-private enum AudioKind: String {
-    case wav
-    case mp3
-    case pcm
-    case unknown
-
-    static func detect(from data: Data, requestedOutput: String) -> AudioKind {
-        if data.count >= 12,
-           data.prefix(4) == Data([0x52, 0x49, 0x46, 0x46]),
-           data.dropFirst(8).prefix(4) == Data([0x57, 0x41, 0x56, 0x45])
-        {
-            return .wav
-        }
-
-        if data.count >= 3, data.prefix(3) == Data([0x49, 0x44, 0x33]) {
-            return .mp3
-        }
-
-        if data.count >= 2 {
-            let bytes = [UInt8](data.prefix(2))
-            if bytes[0] == 0xFF, (bytes[1] & 0xE0) == 0xE0 {
-                return .mp3
-            }
-        }
-
-        if requestedOutput.lowercased().hasPrefix("pcm_") {
-            return .pcm
-        }
-
-        return .unknown
-    }
-}
-
 private enum NormalizeOption: String, CaseIterable, Identifiable {
     case defaultOption
     case auto
@@ -551,50 +524,20 @@ private enum NormalizeOption: String, CaseIterable, Identifiable {
 private func makeReplayStream(
     iterator: AsyncThrowingStream<Data, Error>.Iterator,
     firstChunk: Data,
-    stripWavHeader: Bool,
     onStreamFinished: (@Sendable () -> Void)? = nil
 ) -> AsyncThrowingStream<Data, Error> {
     AsyncThrowingStream { continuation in
         let sendableIterator = UnsafeSendableIterator(iterator: iterator)
         Task {
             var iterator = sendableIterator.iterator
-            var headerBuffer = Data()
-            var headerStripped = stripWavHeader == false
-
-            func drainHeaderIfPossible() {
-                guard headerStripped == false, headerBuffer.count >= 44 else { return }
-                let remainder = headerBuffer.dropFirst(44)
-                if remainder.isEmpty == false {
-                    continuation.yield(Data(remainder))
-                }
-                headerBuffer.removeAll(keepingCapacity: true)
-                headerStripped = true
-            }
-
+            defer { onStreamFinished?() }
             do {
-                if stripWavHeader {
-                    headerBuffer.append(firstChunk)
-                    drainHeaderIfPossible()
-                } else {
-                    continuation.yield(firstChunk)
-                }
-
+                continuation.yield(firstChunk)
                 while let chunk = try await iterator.next() {
-                    if stripWavHeader, headerStripped == false {
-                        headerBuffer.append(chunk)
-                        drainHeaderIfPossible()
-                        continue
-                    }
                     continuation.yield(chunk)
                 }
-
-                if headerStripped == false, headerBuffer.isEmpty == false {
-                    continuation.yield(headerBuffer)
-                }
-                onStreamFinished?()
                 continuation.finish()
             } catch {
-                onStreamFinished?()
                 continuation.finish(throwing: error)
             }
         }

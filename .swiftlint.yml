@@ -9,6 +9,7 @@ excluded:
   - DerivedData
   - .swiftpm
   - Examples/ElevenLabsKitExample/.build
+  - Examples/ElevenLabsKitCLI/.build
 
 disabled_rules:
   - trailing_whitespace
