@@ -4,13 +4,6 @@ import Foundation
 import OSLog
 import Testing
 
-private final class WeakPlayback {
-    weak var value: StreamingAudioPlayback?
-    init(_ value: StreamingAudioPlayback?) {
-        self.value = value
-    }
-}
-
 private final class TeardownProbe: @unchecked Sendable {
     struct Snapshot {
         let closes: Int
@@ -21,6 +14,9 @@ private final class TeardownProbe: @unchecked Sendable {
 
     private let lock = NSLock()
     private let buffers = QueueBuffers()
+    let parsingStarted = DispatchSemaphore(value: 0)
+    let releaseParse = DispatchSemaphore(value: 0)
+    let closed = DispatchSemaphore(value: 0)
     private var closes = 0
     private var parsing = false
     private var inCallback = false
@@ -67,6 +63,18 @@ private final class TeardownProbe: @unchecked Sendable {
         }
     }
 
+    func blockedParser() -> AudioToolboxClient {
+        var client = audio()
+        client.fileStreamParseBytes = { _, _, _, _ in
+            self.setParsing(true)
+            self.parsingStarted.signal()
+            _ = self.releaseParse.wait(timeout: .now() + 2)
+            self.setParsing(false)
+            return noErr
+        }
+        return client
+    }
+
     func audio() -> AudioToolboxClient {
         var audio = AudioToolboxClient.live
         audio.fileStreamOpen = { client, _, _, _, stream in
@@ -76,7 +84,11 @@ private final class TeardownProbe: @unchecked Sendable {
         }
         audio.fileStreamParseBytes = { _, _, _, _ in noErr }
         audio.fileStreamGetPropertyInfo = { _, _, _, _ in -1 }
-        audio.fileStreamClose = { _ in _ = self.close(); return noErr }
+        audio.fileStreamClose = { _ in
+            _ = self.close()
+            self.closed.signal()
+            return noErr
+        }
         audio.queueNewOutput = { _, _, _, _, _, _, queue in
             queue.pointee = OpaquePointer(bitPattern: 2)
             return noErr
@@ -96,19 +108,27 @@ private final class TeardownProbe: @unchecked Sendable {
     }
 }
 
-@Suite(.serialized) final class StreamingAudioTeardownTests {
+@Suite(.serialized) struct StreamingAudioTeardownTests {
+    private func startQueue(_ audio: AudioToolboxClient) -> StreamingAudioPlayback {
+        let playback = StreamingAudioPlayback(logger: Logger(), audio: audio)
+        playback.start()
+        var format = AudioStreamBasicDescription()
+        format.mSampleRate = 44100
+        playback.setupQueueIfNeeded(format)
+        return playback
+    }
+
     @Test func `competing finishes close the stream once`() throws {
         let probe = TeardownProbe()
         let closing = DispatchSemaphore(value: 0)
         let releaseClose = DispatchSemaphore(value: 0)
-        let closed = DispatchSemaphore(value: 0)
         var audio = probe.audio()
         audio.fileStreamClose = { _ in
             if probe.close() == 1 {
                 closing.signal()
                 _ = releaseClose.wait(timeout: .now() + 2)
             }
-            closed.signal()
+            probe.closed.signal()
             return noErr
         }
         let playback = StreamingAudioPlayback(logger: Logger(), audio: audio)
@@ -120,65 +140,39 @@ private final class TeardownProbe: @unchecked Sendable {
         playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
         #expect(probe.snapshot().closes == 1)
         releaseClose.signal()
-        try #require(closed.wait(timeout: .now() + 1) == .success)
+        try #require(probe.closed.wait(timeout: .now() + 1) == .success)
         playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
         #expect(probe.snapshot().closes == 1)
     }
 
     @Test func `finish waits for parsing and retains playback until close`() throws {
         let probe = TeardownProbe()
-        let parsing = DispatchSemaphore(value: 0)
-        let releaseParse = DispatchSemaphore(value: 0)
-        let closed = DispatchSemaphore(value: 0)
-        var audio = probe.audio()
-        audio.fileStreamParseBytes = { _, _, _, _ in
-            probe.setParsing(true)
-            parsing.signal()
-            _ = releaseParse.wait(timeout: .now() + 2)
-            probe.setParsing(false)
-            return noErr
-        }
-        audio.fileStreamClose = { _ in _ = probe.close(); closed.signal(); return noErr }
+        let audio = probe.blockedParser()
         var playback: StreamingAudioPlayback? = StreamingAudioPlayback(logger: Logger(), audio: audio)
-        let weakPlayback = WeakPlayback(playback)
+        let isAlive = { [weak playback] in playback != nil }
         playback?.start()
         playback?.append(Data([0]))
-        defer { releaseParse.signal() }
-        try #require(parsing.wait(timeout: .now() + 1) == .success)
+        defer { probe.releaseParse.signal() }
+        try #require(probe.parsingStarted.wait(timeout: .now() + 1) == .success)
 
         playback?.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
         playback = nil
-        #expect(weakPlayback.value != nil)
+        #expect(isAlive())
         #expect(probe.snapshot().closes == 0)
-        releaseParse.signal()
-        try #require(closed.wait(timeout: .now() + 1) == .success)
+        probe.releaseParse.signal()
+        try #require(probe.closed.wait(timeout: .now() + 1) == .success)
         #expect(probe.snapshot().closes == 1)
         #expect(!probe.snapshot().unsafeClose)
     }
 
     @Test func `stop and input completion do not dispose an active parser`() throws {
         let probe = TeardownProbe()
-        let parsing = DispatchSemaphore(value: 0)
-        let releaseParse = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
-        let closed = DispatchSemaphore(value: 0)
-        var audio = probe.audio()
-        audio.fileStreamParseBytes = { _, _, _, _ in
-            probe.setParsing(true)
-            parsing.signal()
-            _ = releaseParse.wait(timeout: .now() + 2)
-            probe.setParsing(false)
-            return noErr
-        }
-        audio.fileStreamClose = { _ in _ = probe.close(); closed.signal(); return noErr }
-        let playback = StreamingAudioPlayback(logger: Logger(), audio: audio)
-        playback.start()
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
+        let audio = probe.blockedParser()
+        let playback = startQueue(audio)
         playback.append(Data([0]))
-        defer { releaseParse.signal() }
-        try #require(parsing.wait(timeout: .now() + 1) == .success)
+        defer { probe.releaseParse.signal() }
+        try #require(probe.parsingStarted.wait(timeout: .now() + 1) == .success)
 
         Thread.detachNewThread {
             _ = playback.stop(immediate: true)
@@ -188,9 +182,9 @@ private final class TeardownProbe: @unchecked Sendable {
         playback.finishInput()
         playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
         #expect(probe.snapshot().closes == 0)
-        releaseParse.signal()
+        probe.releaseParse.signal()
         try #require(stopped.wait(timeout: .now() + 1) == .success)
-        try #require(closed.wait(timeout: .now() + 1) == .success)
+        try #require(probe.closed.wait(timeout: .now() + 1) == .success)
         #expect(probe.snapshot().closes == 1)
         #expect(!probe.snapshot().unsafeClose)
         #expect(!probe.snapshot().unsafeStop)
@@ -201,7 +195,6 @@ private final class TeardownProbe: @unchecked Sendable {
         let waiting = DispatchSemaphore(value: 0)
         let returned = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
-        let closed = DispatchSemaphore(value: 0)
         var audio = probe.audio()
         audio.fileStreamParseBytes = { _, count, data, _ in
             guard let client = probe.client(), let data else { return -1 }
@@ -217,12 +210,7 @@ private final class TeardownProbe: @unchecked Sendable {
             returned.signal()
             return noErr
         }
-        audio.fileStreamClose = { _ in _ = probe.close(); closed.signal(); return noErr }
-        let playback = StreamingAudioPlayback(logger: Logger(), audio: audio)
-        playback.start()
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
+        let playback = startQueue(audio)
         playback.append(Data(repeating: 1, count: 32768))
         defer { playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil)) }
         try #require(waiting.wait(timeout: .now() + 1) == .success)
@@ -234,7 +222,7 @@ private final class TeardownProbe: @unchecked Sendable {
             stopped.signal()
         }
         try #require(stopped.wait(timeout: .now() + 1) == .success)
-        try #require(closed.wait(timeout: .now() + 1) == .success)
+        try #require(probe.closed.wait(timeout: .now() + 1) == .success)
         #expect(probe.snapshot().closes == 1)
         #expect(!probe.snapshot().unsafeClose)
         #expect(!probe.snapshot().unsafeStop)
@@ -242,7 +230,6 @@ private final class TeardownProbe: @unchecked Sendable {
 
     @Test func `queue callback defers disposal until the callback returns`() throws {
         let probe = TeardownProbe()
-        let closed = DispatchSemaphore(value: 0)
         var audio = probe.audio()
         audio.queueStop = { queue, _ in
             probe.setInCallback(true)
@@ -250,17 +237,12 @@ private final class TeardownProbe: @unchecked Sendable {
             probe.setInCallback(false)
             return noErr
         }
-        audio.fileStreamClose = { _ in _ = probe.close(); closed.signal(); return noErr }
-        let playback = StreamingAudioPlayback(logger: Logger(), audio: audio)
-        playback.start()
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
+        let playback = startQueue(audio)
         var byte: UInt8 = 1
         playback.handlePackets(numberBytes: 1, numberPackets: 1, inputData: &byte, packetDescriptions: nil)
         playback.finishInput()
 
-        try #require(closed.wait(timeout: .now() + 1) == .success)
+        try #require(probe.closed.wait(timeout: .now() + 1) == .success)
         #expect(probe.snapshot().closes == 1)
         #expect(!probe.snapshot().unsafeDispose)
     }

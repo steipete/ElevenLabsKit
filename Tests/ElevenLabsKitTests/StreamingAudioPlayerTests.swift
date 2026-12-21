@@ -2,42 +2,22 @@
 import Foundation
 import Testing
 
-private final class StreamTerminationFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var terminated = false
-
-    func markTerminated() {
-        lock.lock()
-        terminated = true
-        lock.unlock()
-    }
-
-    func isTerminated() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return terminated
-    }
-}
-
-final class StreamingAudioPlayerTests {
-    @MainActor @Test func `stop cancels stream consumption`() async {
-        let termination = StreamTerminationFlag()
+struct StreamingAudioPlayerTests {
+    @MainActor @Test(.timeLimit(.minutes(1))) func `stop cancels stream consumption`() async {
+        let terminated = AsyncStream<Bool>.makeStream()
         let stream = AsyncThrowingStream<Data, Error> { continuation in
-            continuation.onTermination = { _ in termination.markTerminated() }
+            continuation.onTermination = { reason in
+                if case .cancelled = reason { terminated.continuation.yield(true) }
+                terminated.continuation.finish()
+            }
         }
+
         let player = StreamingAudioPlayer()
-        let playbackTask = Task { @MainActor in
-            await player.play(stream: stream)
-        }
-
-        await Task.yield()
-        _ = player.stop()
-
-        let result = await playbackTask.value
-        for _ in 0..<10 where !termination.isTerminated() {
-            await Task.yield()
-        }
-        #expect(result.finished == false)
-        #expect(termination.isTerminated())
+        // The main actor cannot run stop until play suspends with its continuation installed.
+        Task { @MainActor in _ = player.stop() }
+        let result = await player.play(stream: stream)
+        var events = terminated.stream.makeAsyncIterator()
+        #expect(!result.finished)
+        #expect(await events.next() == true)
     }
 }

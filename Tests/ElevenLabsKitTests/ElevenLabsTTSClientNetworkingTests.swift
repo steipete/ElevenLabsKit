@@ -1,260 +1,113 @@
 @testable import ElevenLabsKit
 import Foundation
+import os
 import Testing
 
-@Suite(.serialized) final class ElevenLabsTTSClientNetworkingTests {
-    private actor SleepRecorder {
-        private var calls: [TimeInterval] = []
-        func record(_ seconds: TimeInterval) {
-            calls.append(seconds)
-        }
+@Suite(.serialized) struct ElevenLabsTTSClientNetworkingTests {
+    private let request = ElevenLabsTTSRequest(text: "hi")
+    private let sleeps = OSAllocatedUnfairLock(initialState: [TimeInterval]())
 
-        func snapshot() -> [TimeInterval] {
-            calls
-        }
+    private func client(_ stubs: URLProtocolStub.Stub...) throws -> ElevenLabsTTSClient {
+        try ElevenLabsTTSClient(
+            apiKey: "fixture",
+            baseUrl: #require(URL(string: "https://example.invalid")),
+            urlSession: URLProtocolStub.session(stubs),
+            sleep: { [sleeps] seconds in sleeps.withLock { $0.append(seconds) } }
+        )
     }
 
-    @Test func `synthesize returns data on success`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                    "Content-Type": "audio/mpeg"
-                ]),
-                dataChunks: [Data([0x01, 0x02, 0x03])],
-                error: nil
-            )
-        ])
-        defer {
-            URLProtocolStub.setRequestObserver(nil)
-            URLProtocolStub.setStubs([])
-        }
-
-        var capturedRequest: URLRequest?
-        URLProtocolStub.setRequestObserver { capturedRequest = $0 }
-
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
-        let request = ElevenLabsTTSRequest(text: "hi", outputFormat: "mp3_44100_128")
-
-        let data = try await client.synthesize(voiceId: "voice", request: request)
-        #expect(data == Data([0x01, 0x02, 0x03]))
-        #expect(capturedRequest?.url?.query == "output_format=mp3_44100_128")
-        #expect(ElevenLabsTTSClient.buildPayload(request)["output_format"] == nil)
+    @Test func `fetch sends the format in the query and defaults to MPEG`() async throws {
+        let audio = Data([1, 2, 3])
+        let client = try client(.http(200, audio), .http(200, audio))
+        var mp3 = request
+        mp3.outputFormat = "mp3_44100_128"
+        #expect(try await client.synthesize(voiceId: "voice", request: mp3) == audio)
+        #expect(try await client.synthesize(voiceId: "voice", request: request) == audio)
+        let sent = URLProtocolStub.requests
+        try #require(sent.count == 2)
+        #expect(sent[0].url?.absoluteString == "https://example.invalid/v1/text-to-speech/voice?output_format=mp3_44100_128")
+        #expect(sent[1].url?.query == nil)
+        #expect(sent.allSatisfy { $0.value(forHTTPHeaderField: "Accept") == "audio/mpeg" })
     }
 
     @Test func `hard timeout permits request to finish first`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                    "Content-Type": "audio/mpeg"
-                ]),
-                dataChunks: [Data([0x01])],
-                error: nil
-            )
-        ])
-        defer { URLProtocolStub.setStubs([]) }
-
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(
-            apiKey: "k",
-            baseUrl: #require(URL(string: "https://example.invalid")),
-            urlSession: session,
-            sleep: { _ in try? await Task.sleep(for: .seconds(10)) }
-        )
-
-        let data = try await client.synthesizeWithHardTimeout(
-            voiceId: "voice",
-            request: ElevenLabsTTSRequest(text: "hi"),
-            hardTimeoutSeconds: 10
-        )
-        #expect(data == Data([0x01]))
+        let client = ElevenLabsTTSClient(apiKey: "fixture", urlSession: URLProtocolStub.session([.http(200, Data([1]))]))
+        let data = try await client.synthesizeWithHardTimeout(voiceId: "voice", request: request, hardTimeoutSeconds: 10)
+        #expect(data == Data([1]))
     }
 
-    @Test func `hard timeout rejects invalid duration`() async {
-        let client = ElevenLabsTTSClient(apiKey: "k")
+    @Test func `hard timeout rejects invalid duration`() async throws {
+        let client = try client()
         await #expect(throws: Error.self) {
-            _ = try await client.synthesizeWithHardTimeout(
-                voiceId: "voice",
-                request: ElevenLabsTTSRequest(text: "hi"),
-                hardTimeoutSeconds: 0
-            )
+            try await client.synthesizeWithHardTimeout(voiceId: "voice", request: request, hardTimeoutSeconds: 0)
         }
+        #expect(URLProtocolStub.requests.isEmpty)
     }
 
-    @Test func `synthesize retries on 500 without sleeping in tests`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: [
-                    "Content-Type": "application/json"
-                ]),
-                dataChunks: [Data("nope".utf8)],
-                error: nil
-            ),
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                    "Content-Type": "audio/mpeg"
-                ]),
-                dataChunks: [Data("ok".utf8)],
-                error: nil
-            )
-        ])
-        defer { URLProtocolStub.setStubs([]) }
-
-        let sleepRecorder = SleepRecorder()
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(
-            apiKey: "k",
-            baseUrl: #require(URL(string: "https://example.invalid")),
-            urlSession: session,
-            sleep: { seconds in await sleepRecorder.record(seconds) }
-        )
-
-        let data = try await client.synthesize(voiceId: "voice", request: ElevenLabsTTSRequest(text: "hi", outputFormat: "mp3_44100_128"))
-        #expect(String(data: data, encoding: .utf8) == "ok")
-        #expect(await (sleepRecorder.snapshot()).count == 1)
+    @Test func `server and transport retries share a budget and honor Retry-After`() async throws {
+        let client = try client(.http(500, Data()), .http(429, Data(), retryAfter: "2"), .http(200, Data([3])))
+        #expect(try await client.synthesize(voiceId: "voice", request: request) == Data([3]))
+        #expect(sleeps.withLock { $0 } == [0.25, 2])
     }
 
-    @Test func `synthesize does not retry client errors`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: [
-                    "Content-Type": "application/json"
-                ]),
-                dataChunks: [Data(#"{"detail":"bad request"}"#.utf8)],
-                error: nil
-            )
-        ])
-        defer {
-            URLProtocolStub.setRequestObserver(nil)
-            URLProtocolStub.setStubs([])
+    @Test func `third failure is surfaced without another delay`() async throws {
+        let client = try client(.failure(.timedOut), .http(503, Data()), .http(502, Data("offline".utf8)))
+        await #expect {
+            try await client.synthesize(voiceId: "voice", request: request)
+        } throws: { error in
+            (error as NSError).code == 502 && error.localizedDescription.contains("offline")
         }
-
-        var requestCount = 0
-        URLProtocolStub.setRequestObserver { _ in requestCount += 1 }
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
-
-        await #expect(throws: Error.self) {
-            _ = try await client.synthesize(voiceId: "voice", request: ElevenLabsTTSRequest(text: "hi"))
-        }
-        #expect(requestCount == 1)
+        #expect(sleeps.withLock { $0 } == [0.25, 0.75])
+        #expect(URLProtocolStub.requests.count == 3)
     }
 
-    @Test func `synthesize does not retry cancellation`() async throws {
-        URLProtocolStub.setStubs([
-            .init(response: nil, dataChunks: [], error: URLError(.cancelled))
-        ])
-        defer {
-            URLProtocolStub.setRequestObserver(nil)
-            URLProtocolStub.setStubs([])
-        }
-
-        var requestCount = 0
-        URLProtocolStub.setRequestObserver { _ in requestCount += 1 }
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
-
-        await #expect(throws: Error.self) {
-            _ = try await client.synthesize(voiceId: "voice", request: ElevenLabsTTSRequest(text: "hi"))
-        }
-        #expect(requestCount == 1)
+    @Test(arguments: [
+        URLProtocolStub.Stub.http(400, Data(), type: "application/json"),
+        .failure(.cancelled),
+        .http(200, Data("not audio".utf8), type: "text/plain")
+    ])
+    func `client errors, cancellation and non-audio responses do not retry`(_ stub: URLProtocolStub.Stub) async throws {
+        let client = try client(stub)
+        await #expect(throws: Error.self) { try await client.synthesize(voiceId: "voice", request: request) }
+        #expect(URLProtocolStub.requests.count == 1)
+        #expect(sleeps.withLock { $0.isEmpty })
     }
 
-    @Test func `synthesize accepts octet stream for PCM`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                    "Content-Type": "application/octet-stream"
-                ]),
-                dataChunks: [Data(repeating: 0, count: 4)],
-                error: nil
-            )
-        ])
-        defer { URLProtocolStub.setStubs([]) }
-
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
-        let data = try await client.synthesize(voiceId: "voice", request: ElevenLabsTTSRequest(text: "hi", outputFormat: "pcm_44100"))
-        #expect(data.count == 4)
+    @Test func `PCM accepts octet streams`() async throws {
+        let samples = Data(repeating: 0, count: 4)
+        let client = try client(.http(200, samples, type: "application/octet-stream"))
+        let request = ElevenLabsTTSRequest(text: "hi", outputFormat: "pcm_44100")
+        #expect(try await client.synthesize(voiceId: "voice", request: request) == samples)
+        #expect(URLProtocolStub.requests.first?.value(forHTTPHeaderField: "Accept") == "audio/pcm")
     }
 
-    @Test func `synthesize throws for non audio content type`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                    "Content-Type": "text/plain"
-                ]),
-                dataChunks: [Data("no audio".utf8)],
-                error: nil
-            )
-        ])
-        defer { URLProtocolStub.setStubs([]) }
-
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
-
-        await #expect(throws: Error.self) {
-            _ = try await client.synthesize(voiceId: "voice", request: ElevenLabsTTSRequest(text: "hi", outputFormat: "mp3_44100_128"))
-        }
+    @Test func `list voices decodes optional names`() async throws {
+        let body = Data(#"{"voices":[{"voice_id":"v1","name":"A"},{"voice_id":"v2"}]}"#.utf8)
+        let voices = try await client(.http(200, body, type: "application/json")).listVoices()
+        #expect(voices.map(\.voiceId) == ["v1", "v2"])
+        #expect(voices.map(\.name) == ["A", nil])
     }
 
-    @Test func `list voices decodes response`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/voices"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil),
-                dataChunks: [Data(#"{"voices":[{"voice_id":"v1","name":"A"},{"voice_id":"v2"}]}"#.utf8)],
-                error: nil
-            )
-        ])
-        defer { URLProtocolStub.setStubs([]) }
-
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
-        let voices = try await client.listVoices()
-        #expect(voices.count == 2)
-        #expect(voices[0].voiceId == "v1")
-        #expect(voices[0].name == "A")
-        #expect(voices[1].voiceId == "v2")
-    }
-
-    @Test func `stream synthesize builds URL with output format and latency tier`() async throws {
-        let url = try #require(URL(string: "https://example.invalid/v1/text-to-speech/voice/stream?output_format=mp3_44100_128&optimize_streaming_latency=4"))
-        URLProtocolStub.setStubs([
-            .init(
-                response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                    "Content-Type": "audio/mpeg"
-                ]),
-                dataChunks: [Data(repeating: 0x7F, count: 10000)],
-                error: nil
-            )
-        ])
-        defer {
-            URLProtocolStub.setRequestObserver(nil)
-            URLProtocolStub.setStubs([])
-        }
-
-        var requestedURL: URL?
-        URLProtocolStub.setRequestObserver { request in requestedURL = request.url }
-
-        let session = URLProtocolStub.makeSession()
-        let client = try ElevenLabsTTSClient(apiKey: "k", baseUrl: #require(URL(string: "https://example.invalid")), urlSession: session)
+    @Test func `streaming sets the format and latency and preserves all bytes`() async throws {
+        let data = Data(repeating: 0x7F, count: 10000)
+        let client = try client(.http(200, data))
         let request = ElevenLabsTTSRequest(text: "hi", outputFormat: "mp3_44100_128", latencyTier: 4)
-
         var chunks: [Data] = []
         for try await chunk in client.streamSynthesize(voiceId: "voice", request: request) {
             chunks.append(chunk)
         }
+        let sent = try #require(URLProtocolStub.requests.first)
+        #expect(sent.url?.absoluteString == "https://example.invalid/v1/text-to-speech/voice/stream?output_format=mp3_44100_128&optimize_streaming_latency=4")
+        #expect(sent.value(forHTTPHeaderField: "Accept") == "audio/mpeg")
+        #expect(chunks.map(\.count) == [2048, 2048, 2048, 2048, 1808])
+        #expect(Data(chunks.joined()) == data)
+    }
 
-        #expect(requestedURL?.absoluteString.contains("output_format=mp3_44100_128") == true)
-        #expect(requestedURL?.absoluteString.contains("optimize_streaming_latency=4") == true)
-        #expect(chunks.first?.count == 2048)
-        #expect(chunks.reduce(0) { $0 + $1.count } == 10000)
+    @Test func `unspecified streaming format leaves Accept unset`() async throws {
+        let client = try client(.http(200, Data([1])))
+        let stream = client.streamSynthesize(voiceId: "voice", request: request)
+        #expect(try await stream.first { _ in true } == Data([1]))
+        let sent = try #require(URLProtocolStub.requests.first)
+        #expect(sent.value(forHTTPHeaderField: "Accept") == nil)
     }
 }

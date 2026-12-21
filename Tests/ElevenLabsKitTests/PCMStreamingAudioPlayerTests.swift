@@ -3,7 +3,7 @@ import AVFoundation
 import Testing
 
 @MainActor
-private final class FakePCMPlayerNode: PCMPlayerNodeing {
+private final class FakePCMPlayerNode: PCMPlayerNode {
     var isPlaying = false
     var currentTimeSecondsValue: Double?
     var startedBeforeScheduling = false

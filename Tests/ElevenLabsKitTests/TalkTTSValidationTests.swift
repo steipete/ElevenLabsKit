@@ -27,7 +27,8 @@ final class TalkTTSValidationTests {
 
     @Test func `validated seed bounds`() {
         #expect(TalkTTSValidation.validatedSeed(0) == 0)
-        #expect(TalkTTSValidation.validatedSeed(1234) == 1234)
+        #expect(TalkTTSValidation.validatedSeed(Int(UInt32.max)) == .max)
+        #expect(TalkTTSValidation.validatedSeed(Int(UInt32.max) + 1) == nil)
         #expect(TalkTTSValidation.validatedSeed(-1) == nil)
     }
 

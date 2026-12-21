@@ -1,6 +1,6 @@
 import Foundation
 
-/// A minimal voice descriptor returned by the ElevenLabs voices endpoint.
+/// A voice descriptor returned by the ElevenLabs voices endpoint.
 public struct ElevenLabsVoice: Decodable, Sendable {
     /// Unique voice identifier.
     public let voiceId: String
@@ -40,7 +40,6 @@ public struct ElevenLabsTTSRequest: Sendable {
     /// Streaming latency tier (0–4).
     public var latencyTier: Int?
 
-    /// Creates a request payload.
     public init(
         text: String,
         modelId: String? = nil,
@@ -84,7 +83,6 @@ public struct ElevenLabsTTSClient: Sendable {
     private let urlSession: URLSession
     private let sleep: @Sendable (TimeInterval) async -> Void
 
-    /// Creates a client.
     public init(
         apiKey: String,
         requestTimeoutSeconds: TimeInterval = 45,
@@ -141,77 +139,49 @@ public struct ElevenLabsTTSClient: Sendable {
 
     /// Synthesizes speech and returns the full audio payload.
     public func synthesize(voiceId: String, request: ElevenLabsTTSRequest) async throws -> Data {
-        let url = Self.synthesisURL(
-            baseUrl: baseUrl,
-            voiceId: voiceId,
-            outputFormat: request.outputFormat,
-            streaming: false,
-            latencyTier: nil
-        )
+        let req = try synthesisRequest(voiceId: voiceId, request: request, streaming: false)
+        var delays = [0.25, 0.75].makeIterator()
 
-        let body = try JSONSerialization.data(withJSONObject: Self.buildPayload(request), options: [])
-
-        var lastError: Error?
-        for attempt in 0..<3 {
-            let req = Self.buildSynthesizeRequest(
-                url: url,
-                apiKey: apiKey,
-                body: body,
-                timeoutSeconds: requestTimeoutSeconds,
-                outputFormat: request.outputFormat
-            )
-
+        while true {
+            let data: Data
+            let response: URLResponse
             do {
-                let (data, response) = try await urlSession.data(for: req)
-                if let http = response as? HTTPURLResponse {
-                    let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "unknown").lowercased()
-                    if http.statusCode == 429 || http.statusCode >= 500 {
-                        let message = Self.truncatedErrorBody(data)
-                        lastError = NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
-                            NSLocalizedDescriptionKey: "ElevenLabs retryable failure: \(http.statusCode) ct=\(contentType) \(message)"
-                        ])
-                        if attempt < 2 {
-                            let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "")
-                            let baseDelay = [0.25, 0.75, 1.5][attempt]
-                            let delaySeconds = max(baseDelay, retryAfter ?? 0)
-                            await sleep(delaySeconds)
-                            try Task.checkCancellation()
-                            continue
-                        }
-                        throw lastError!
-                    }
-
-                    if http.statusCode >= 400 {
-                        let message = Self.truncatedErrorBody(data)
-                        throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
-                            NSLocalizedDescriptionKey: "ElevenLabs failed: \(http.statusCode) ct=\(contentType) \(message)"
-                        ])
-                    }
-
-                    if !Self.isAudioContentType(contentType, outputFormat: request.outputFormat) {
-                        let message = Self.truncatedErrorBody(data)
-                        throw NSError(domain: "ElevenLabsTTS", code: 415, userInfo: [
-                            NSLocalizedDescriptionKey: "ElevenLabs returned non-audio ct=\(contentType) \(message)"
-                        ])
-                    }
-                }
-                return data
+                (data, response) = try await urlSession.data(for: req)
             } catch {
-                if Task.isCancelled || Self.isCancellation(error) {
-                    throw error
-                }
-                lastError = error
-                if attempt < 2, Self.isRetryableTransportError(error) {
-                    await sleep([0.25, 0.75, 1.5][attempt])
-                    try Task.checkCancellation()
-                    continue
-                }
-                throw error
+                let transport = error as NSError
+                guard !Task.isCancelled, !(error is CancellationError), transport.domain == NSURLErrorDomain,
+                      transport.code != NSURLErrorCancelled, let delay = delays.next()
+                else { throw error }
+                await sleep(delay)
+                try Task.checkCancellation()
+                continue
             }
+
+            guard let http = response as? HTTPURLResponse else { return data }
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "unknown").lowercased()
+            if http.statusCode == 429 || http.statusCode >= 500 {
+                guard let delay = delays.next() else {
+                    throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
+                        NSLocalizedDescriptionKey: "ElevenLabs retryable failure: \(http.statusCode) ct=\(contentType) \(Self.truncatedErrorBody(data))"
+                    ])
+                }
+                let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 0
+                await sleep(max(delay, retryAfter))
+                try Task.checkCancellation()
+                continue
+            }
+            if http.statusCode >= 400 {
+                throw NSError(domain: "ElevenLabsTTS", code: http.statusCode, userInfo: [
+                    NSLocalizedDescriptionKey: "ElevenLabs failed: \(http.statusCode) ct=\(contentType) \(Self.truncatedErrorBody(data))"
+                ])
+            }
+            guard Self.isAudioContentType(contentType, outputFormat: request.outputFormat) else {
+                throw NSError(domain: "ElevenLabsTTS", code: 415, userInfo: [
+                    NSLocalizedDescriptionKey: "ElevenLabs returned non-audio ct=\(contentType) \(Self.truncatedErrorBody(data))"
+                ])
+            }
+            return data
         }
-        throw lastError ?? NSError(domain: "ElevenLabsTTS", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "ElevenLabs failed"
-        ])
     }
 
     /// Synthesizes speech as a byte stream. Yields audio chunks as they arrive.
@@ -223,25 +193,7 @@ public struct ElevenLabsTTSClient: Sendable {
             let chunkSize = 2048
             let task = Task {
                 do {
-                    let url = Self.synthesisURL(
-                        baseUrl: baseUrl,
-                        voiceId: voiceId,
-                        outputFormat: request.outputFormat,
-                        streaming: true,
-                        latencyTier: request.latencyTier
-                    )
-                    let body = try JSONSerialization.data(withJSONObject: Self.buildPayload(request), options: [])
-
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "POST"
-                    req.httpBody = body
-                    req.timeoutInterval = requestTimeoutSeconds
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    if let accept = Self.acceptHeader(for: request.outputFormat) {
-                        req.setValue(accept, forHTTPHeaderField: "Accept")
-                    }
-                    req.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-
+                    let req = try synthesisRequest(voiceId: voiceId, request: request, streaming: true)
                     let (bytes, response) = try await urlSession.bytes(for: req)
                     guard let http = response as? HTTPURLResponse else {
                         throw NSError(domain: "ElevenLabsTTS", code: 1, userInfo: [
@@ -313,7 +265,7 @@ public struct ElevenLabsTTSClient: Sendable {
     /// Validates a supported output format string.
     public static func validatedOutputFormat(_ value: String?) -> String? {
         let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.hasPrefix("mp3_") || trimmed.hasPrefix("pcm_") else { return nil }
+        guard trimmed.hasPrefix("mp3_") || trimmed.hasPrefix("pcm_") else { return nil }
         return trimmed
     }
 
@@ -336,32 +288,16 @@ public struct ElevenLabsTTSClient: Sendable {
         if let modelId = request.modelId?.trimmingCharacters(in: .whitespacesAndNewlines), !modelId.isEmpty {
             payload["model_id"] = modelId
         }
-        if let seed = request.seed {
-            payload["seed"] = seed
-        }
-        if let normalize = request.normalize {
-            payload["apply_text_normalization"] = normalize
-        }
-        if let language = request.language {
-            payload["language_code"] = language
-        }
+        payload["seed"] = request.seed
+        payload["apply_text_normalization"] = request.normalize
+        payload["language_code"] = request.language
 
         var voiceSettings: [String: Any] = [:]
-        if let speed = request.speed {
-            voiceSettings["speed"] = speed
-        }
-        if let stability = request.stability {
-            voiceSettings["stability"] = stability
-        }
-        if let similarity = request.similarity {
-            voiceSettings["similarity_boost"] = similarity
-        }
-        if let style = request.style {
-            voiceSettings["style"] = style
-        }
-        if let speakerBoost = request.speakerBoost {
-            voiceSettings["use_speaker_boost"] = speakerBoost
-        }
+        voiceSettings["speed"] = request.speed
+        voiceSettings["stability"] = request.stability
+        voiceSettings["similarity_boost"] = request.similarity
+        voiceSettings["style"] = request.style
+        voiceSettings["use_speaker_boost"] = request.speakerBoost
         if !voiceSettings.isEmpty {
             payload["voice_settings"] = voiceSettings
         }
@@ -373,13 +309,7 @@ public struct ElevenLabsTTSClient: Sendable {
         return raw.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
     }
 
-    static func synthesisURL(
-        baseUrl: URL,
-        voiceId: String,
-        outputFormat: String?,
-        streaming: Bool,
-        latencyTier: Int?
-    ) -> URL {
+    private func synthesisRequest(voiceId: String, request: ElevenLabsTTSRequest, streaming: Bool) throws -> URLRequest {
         var url = baseUrl
         url.appendPathComponent("v1")
         url.appendPathComponent("text-to-speech")
@@ -388,33 +318,28 @@ public struct ElevenLabsTTSClient: Sendable {
             url.appendPathComponent("stream")
         }
 
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url
+        if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            var items = components.queryItems ?? []
+            if let format = request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines), !format.isEmpty {
+                items.append(URLQueryItem(name: "output_format", value: format))
+            }
+            if streaming, let tier = request.latencyTier {
+                items.append(URLQueryItem(name: "optimize_streaming_latency", value: String(tier)))
+            }
+            components.queryItems = items.isEmpty ? nil : items
+            url = components.url ?? url
         }
-        var items = components.queryItems ?? []
-        if let outputFormat = outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !outputFormat.isEmpty
-        {
-            items.append(URLQueryItem(name: "output_format", value: outputFormat))
-        }
-        if let latencyTier {
-            items.append(URLQueryItem(name: "optimize_streaming_latency", value: "\(latencyTier)"))
-        }
-        components.queryItems = items.isEmpty ? nil : items
-        return components.url ?? url
-    }
 
-    private static func isCancellation(_ error: Error) -> Bool {
-        if error is CancellationError {
-            return true
-        }
-        let nsError = error as NSError
-        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
-    }
-
-    private static func isRetryableTransportError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        return nsError.domain == NSURLErrorDomain && nsError.code != NSURLErrorCancelled
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = try JSONSerialization.data(withJSONObject: Self.buildPayload(request))
+        req.timeoutInterval = requestTimeoutSeconds
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
+        // Only non-streaming requests default to MPEG when no format is specified.
+        let accept = Self.acceptHeader(for: request.outputFormat) ?? (streaming ? nil : "audio/mpeg")
+        req.setValue(accept, forHTTPHeaderField: "Accept")
+        return req
     }
 
     private static func acceptHeader(for outputFormat: String?) -> String? {
@@ -426,23 +351,6 @@ public struct ElevenLabsTTSClient: Sendable {
             return "audio/mpeg"
         }
         return nil
-    }
-
-    static func buildSynthesizeRequest(
-        url: URL,
-        apiKey: String,
-        body: Data,
-        timeoutSeconds: TimeInterval,
-        outputFormat: String?
-    ) -> URLRequest {
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.httpBody = body
-        req.timeoutInterval = timeoutSeconds
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(Self.acceptHeader(for: outputFormat) ?? "audio/mpeg", forHTTPHeaderField: "Accept")
-        req.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-        return req
     }
 
     private static func isAudioContentType(_ contentType: String, outputFormat: String?) -> Bool {

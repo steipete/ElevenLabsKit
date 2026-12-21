@@ -18,8 +18,6 @@ final class StreamingAudioPlayback: @unchecked Sendable {
 
     private var audioFileStream: AudioFileStreamID?
     private var audioQueue: AudioQueueRef?
-    fileprivate var audioFormat: AudioStreamBasicDescription?
-    fileprivate var maxPacketSize: UInt32 = 0
 
     private var availableBuffers: [AudioQueueBufferRef] = []
     private var currentBuffer: AudioQueueBufferRef?
@@ -198,7 +196,6 @@ final class StreamingAudioPlayback: @unchecked Sendable {
         guard audioQueue == nil, !isTearingDown() else { return }
 
         var format = asbd
-        audioFormat = format
         sampleRate = format.mSampleRate
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
@@ -294,14 +291,7 @@ final class StreamingAudioPlayback: @unchecked Sendable {
         inputData: UnsafeRawPointer,
         packetDescriptions: UnsafeMutablePointer<AudioStreamPacketDescription>?
     ) {
-        if isTearingDown() {
-            return
-        }
-        if audioQueue == nil, let format = audioFormat {
-            setupQueueIfNeeded(format)
-        }
-
-        guard audioQueue != nil else { return }
+        guard !isTearingDown(), audioQueue != nil else { return }
 
         let bytes = inputData.assumingMemoryBound(to: UInt8.self)
         let packetCount = Int(numberPackets)
@@ -348,12 +338,7 @@ final class StreamingAudioPlayback: @unchecked Sendable {
         guard let audioQueue, sampleRate > 0 else { return nil }
         var timeStamp = AudioTimeStamp()
         let status = audio.queueGetCurrentTime(audioQueue, nil, &timeStamp, nil)
-        if status != noErr {
-            return nil
-        }
-        if timeStamp.mSampleTime.isNaN {
-            return nil
-        }
+        guard status == noErr, !timeStamp.mSampleTime.isNaN else { return nil }
         return timeStamp.mSampleTime / sampleRate
     }
 
@@ -380,21 +365,11 @@ func propertyListenerProc(
 ) {
     let playback = Unmanaged<StreamingAudioPlayback>.fromOpaque(inClientData).takeUnretainedValue()
 
-    if inPropertyID == kAudioFileStreamProperty_DataFormat {
-        var format = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        let status = playback.audio.fileStreamGetProperty(inAudioFileStream, inPropertyID, &size, &format)
-        if status == noErr {
-            playback.audioFormat = format
-            playback.setupQueueIfNeeded(format)
-        }
-    } else if inPropertyID == kAudioFileStreamProperty_PacketSizeUpperBound {
-        var maxPacketSize: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        let status = playback.audio.fileStreamGetProperty(inAudioFileStream, inPropertyID, &size, &maxPacketSize)
-        if status == noErr {
-            playback.maxPacketSize = maxPacketSize
-        }
+    guard inPropertyID == kAudioFileStreamProperty_DataFormat else { return }
+    var format = AudioStreamBasicDescription()
+    var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    if playback.audio.fileStreamGetProperty(inAudioFileStream, inPropertyID, &size, &format) == noErr {
+        playback.setupQueueIfNeeded(format)
     }
 }
 

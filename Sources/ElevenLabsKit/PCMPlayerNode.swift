@@ -1,7 +1,7 @@
 @preconcurrency import AVFoundation
 
 @MainActor
-protocol PCMPlayerNodeing: AnyObject {
+protocol PCMPlayerNode: AnyObject {
     var isPlaying: Bool { get }
     func attach(to engine: AVAudioEngine)
     func connect(to engine: AVAudioEngine, format: AVAudioFormat)
@@ -16,12 +16,8 @@ protocol PCMPlayerNodeing: AnyObject {
 }
 
 @MainActor
-final class AVAudioPlayerNodeAdapter: PCMPlayerNodeing {
-    private let node: AVAudioPlayerNode
-
-    init(node: AVAudioPlayerNode = AVAudioPlayerNode()) {
-        self.node = node
-    }
+final class AVAudioPlayerNodeAdapter: PCMPlayerNode {
+    private let node = AVAudioPlayerNode()
 
     var isPlaying: Bool {
         node.isPlaying
@@ -40,9 +36,7 @@ final class AVAudioPlayerNodeAdapter: PCMPlayerNodeing {
         completionCallbackType: AVAudioPlayerNodeCompletionCallbackType,
         completionHandler: @escaping @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void
     ) {
-        node.scheduleBuffer(buffer, completionCallbackType: completionCallbackType) { callbackType in
-            completionHandler(callbackType)
-        }
+        node.scheduleBuffer(buffer, completionCallbackType: completionCallbackType, completionHandler: completionHandler)
     }
 
     func play() {
