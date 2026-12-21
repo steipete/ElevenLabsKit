@@ -50,28 +50,11 @@ struct ElevenLabsKitCLI {
                 latencyTier: args.latencyTier
             )
 
+            let options = PlaybackOptions(voiceId: voiceId, play: args.play, outputPath: args.outputPath, metrics: args.metrics)
             if args.stream {
-                try await streamAndMaybePlay(
-                    client: client,
-                    request: request,
-                    options: PlaybackOptions(
-                        voiceId: voiceId,
-                        play: args.play,
-                        outputPath: args.outputPath,
-                        metrics: args.metrics
-                    )
-                )
+                try await streamAndMaybePlay(client: client, request: request, options: options)
             } else {
-                try await fetchAndMaybePlay(
-                    client: client,
-                    request: request,
-                    options: PlaybackOptions(
-                        voiceId: voiceId,
-                        play: args.play,
-                        outputPath: args.outputPath,
-                        metrics: args.metrics
-                    )
-                )
+                try await fetchAndMaybePlay(client: client, request: request, options: options)
             }
         }
     }
@@ -83,53 +66,32 @@ private enum CLICommand {
 }
 
 private struct CLIArguments {
-    var command: CLICommand
-    var showHelp: Bool
+    var command: CLICommand = .speak
+    var showHelp = false
     var apiKey: String?
     var voiceId: String?
     var modelId: String?
     var outputFormat: String?
     var latencyTier: Int?
-    var stream: Bool
-    var play: Bool
-    var metrics: Bool
+    var stream = true
+    var play = true
+    var metrics = false
     var outputPath: String?
     var search: String?
     var limit: Int?
-    var textParts: [String]
+    var textParts: [String] = []
 
     static func parse() throws -> CLIArguments {
-        var args = Array(CommandLine.arguments.dropFirst())
-        var command: CLICommand = .speak
-        var showHelp = false
-
+        var args = CommandLine.arguments.dropFirst()
+        var parsed = CLIArguments()
         if let first = args.first, first == "voices" || first == "speak" {
-            command = first == "voices" ? .voices : .speak
+            parsed.command = first == "voices" ? .voices : .speak
             args.removeFirst()
         }
 
-        var parsed = CLIArguments(
-            command: command,
-            showHelp: false,
-            apiKey: nil,
-            voiceId: nil,
-            modelId: nil,
-            outputFormat: nil,
-            latencyTier: nil,
-            stream: true,
-            play: true,
-            metrics: false,
-            outputPath: nil,
-            search: nil,
-            limit: nil,
-            textParts: []
-        )
-
-        while args.isEmpty == false {
-            let arg = args.removeFirst()
+        while let arg = args.popFirst() {
             switch arg {
             case "-h", "--help":
-                showHelp = true
                 parsed.showHelp = true
             case "--api-key":
                 parsed.apiKey = try requireValue(&args, flag: arg)
@@ -172,10 +134,6 @@ private struct CLIArguments {
 
         if parsed.voiceId == "?" {
             parsed.command = .voices
-        }
-
-        if showHelp {
-            parsed.showHelp = true
         }
 
         return parsed
@@ -305,9 +263,7 @@ private func fetchAndMaybePlay(
     }
     guard options.play else { return }
 
-    let normalizedOutput = ElevenLabsTTSClient.validatedOutputFormat(request.outputFormat)
-        ?? request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines)
-        ?? ""
+    let normalizedOutput = request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let detected = AudioPayloadKind.detect(from: data, requestedOutput: normalizedOutput)
 
     switch detected {
@@ -517,11 +473,10 @@ private struct CLIError: LocalizedError {
     }
 }
 
-private func requireValue(_ args: inout [String], flag: String) throws -> String {
-    guard let value = args.first else {
+private func requireValue(_ args: inout ArraySlice<String>, flag: String) throws -> String {
+    guard let value = args.popFirst() else {
         throw CLIError("Missing value for \(flag).")
     }
-    args.removeFirst()
     return value
 }
 

@@ -8,17 +8,15 @@ public struct StreamingPlaybackResult: Sendable {
     /// Timestamp in seconds where playback stopped, if interrupted.
     public let interruptedAt: Double?
 
-    /// Creates a playback result.
     public init(finished: Bool, interruptedAt: Double?) {
         self.finished = finished
         self.interruptedAt = interruptedAt
     }
 }
 
-/// Plays streaming audio chunks using the shared AVAudioSession-backed player.
+/// Plays streamed MP3 packets through Audio Queue Services.
 @MainActor
 public final class StreamingAudioPlayer: NSObject {
-    /// Shared player instance.
     public static let shared = StreamingAudioPlayer()
 
     private let logger = Logger(subsystem: "com.steipete.clawdis", category: "talk.tts.stream")
@@ -27,7 +25,7 @@ public final class StreamingAudioPlayer: NSObject {
 
     /// Starts playing a streaming audio payload.
     public func play(stream: AsyncThrowingStream<Data, Error>) async -> StreamingPlaybackResult {
-        stopInternal()
+        _ = stop()
 
         let playback = StreamingAudioPlayback(logger: logger)
         self.playback = playback
@@ -61,21 +59,8 @@ public final class StreamingAudioPlayer: NSObject {
         streamTask?.cancel()
         streamTask = nil
         let interruptedAt = playback.stop(immediate: true)
-        finish(playback: playback, result: StreamingPlaybackResult(finished: false, interruptedAt: interruptedAt))
-        return interruptedAt
-    }
-
-    private func stopInternal() {
-        streamTask?.cancel()
-        streamTask = nil
-        guard let playback else { return }
-        let interruptedAt = playback.stop(immediate: true)
-        finish(playback: playback, result: StreamingPlaybackResult(finished: false, interruptedAt: interruptedAt))
-    }
-
-    private func finish(playback: StreamingAudioPlayback, result: StreamingPlaybackResult) {
-        playback.finish(result)
-        guard self.playback === playback else { return }
+        playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: interruptedAt))
         self.playback = nil
+        return interruptedAt
     }
 }

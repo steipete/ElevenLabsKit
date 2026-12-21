@@ -3,24 +3,18 @@ import Security
 
 enum ExampleSecrets {
     static func discoverElevenLabsAPIKey() -> String? {
-        firstNonEmpty([
-            env("XI_API_KEY"),
-            env("ELEVENLABS_API_KEY"),
-            env("ELEVEN_API_KEY"),
-            env("ELEVENLABS_XI_API_KEY"),
-            keychainValue(service: "ElevenLabs", account: "xi-api-key"),
-            keychainValue(service: "ElevenLabs", account: "apiKey"),
-            keychainValue(service: "ElevenLabsKit", account: "xi-api-key"),
-            keychainValue(service: "api.elevenlabs.io", account: "xi-api-key"),
-            netrcPassword(machine: "api.elevenlabs.io")
-        ])
+        let key = env("XI_API_KEY") ?? env("ELEVENLABS_API_KEY") ?? env("ELEVEN_API_KEY") ?? env("ELEVENLABS_XI_API_KEY")
+        if let key { return key }
+
+        return keychainValue(service: "ElevenLabs", account: "xi-api-key")
+            ?? keychainValue(service: "ElevenLabs", account: "apiKey")
+            ?? keychainValue(service: "ElevenLabsKit", account: "xi-api-key")
+            ?? keychainValue(service: "api.elevenlabs.io", account: "xi-api-key")
+            ?? netrcPassword(machine: "api.elevenlabs.io")
     }
 
     static func discoverElevenLabsVoiceID() -> String? {
-        firstNonEmpty([
-            env("ELEVENLABS_VOICE_ID"),
-            env("XI_VOICE_ID")
-        ])
+        env("ELEVENLABS_VOICE_ID") ?? env("XI_VOICE_ID")
     }
 
     private static func env(_ name: String) -> String? {
@@ -93,10 +87,6 @@ enum ExampleSecrets {
         return withoutComments
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
-    }
-
-    private static func firstNonEmpty(_ values: [String?]) -> String? {
-        values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }.first
     }
 }
 

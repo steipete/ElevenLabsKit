@@ -2,13 +2,8 @@ import AVFoundation
 @testable import ElevenLabsKit
 import Testing
 
-final class CoverageSmokeTests {
-    @Test func `audio toolbox client live can be constructed`() {
-        _ = AudioToolboxClient.live
-        #expect(true)
-    }
-
-    @Test @MainActor func `av audio player node adapter basic calls dont crash`() throws {
+struct PlaybackAdapterTests {
+    @Test @MainActor func `stopped AVAudioPlayerNode has no playback time`() throws {
         let engine = AVAudioEngine()
         let adapter = AVAudioPlayerNodeAdapter()
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))

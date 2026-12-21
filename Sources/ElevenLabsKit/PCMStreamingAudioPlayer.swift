@@ -5,17 +5,16 @@ import OSLog
 /// Plays 16-bit PCM streaming audio using AVAudioEngine.
 @MainActor
 public final class PCMStreamingAudioPlayer {
-    /// Shared PCM player instance.
     public static let shared = PCMStreamingAudioPlayer()
 
     private let logger = Logger(subsystem: "com.steipete.clawdis", category: "talk.tts.pcm")
-    private let playerFactory: () -> PCMPlayerNodeing
+    private let playerFactory: () -> PCMPlayerNode
     private let engineFactory: () -> AVAudioEngine
     private let startEngine: (AVAudioEngine) throws -> Void
     private let stopEngine: (AVAudioEngine) -> Void
     private let beforeSchedulingBuffer: () async -> Void
     private var engine: AVAudioEngine
-    private var player: PCMPlayerNodeing
+    private var player: PCMPlayerNode
     private var format: AVAudioFormat?
     private var pendingBuffers: Int = 0
     private var inputFinished = false
@@ -23,7 +22,6 @@ public final class PCMStreamingAudioPlayer {
     private var streamTask: Task<Void, Never>?
     private var playbackGeneration = 0
 
-    /// Creates a default PCM player.
     public init() {
         self.playerFactory = { AVAudioPlayerNodeAdapter() }
         self.engineFactory = { AVAudioEngine() }
@@ -36,7 +34,7 @@ public final class PCMStreamingAudioPlayer {
     }
 
     init(
-        playerFactory: @escaping () -> PCMPlayerNodeing,
+        playerFactory: @escaping () -> PCMPlayerNode,
         engineFactory: @escaping () -> AVAudioEngine,
         startEngine: @escaping (AVAudioEngine) throws -> Void,
         stopEngine: @escaping (AVAudioEngine) -> Void,
@@ -93,7 +91,7 @@ public final class PCMStreamingAudioPlayer {
 
     /// Stops playback immediately and returns the interrupted timestamp.
     public func stop() -> Double? {
-        let interruptedAt = currentTimeSeconds()
+        let interruptedAt = player.currentTimeSeconds()
         stopInternal()
         finish(StreamingPlaybackResult(finished: false, interruptedAt: interruptedAt))
         return interruptedAt
@@ -181,7 +179,7 @@ public final class PCMStreamingAudioPlayer {
 
     private func interruptCurrentPlayback() {
         let hadContinuation = continuation != nil
-        let interruptedAt = hadContinuation ? currentTimeSeconds() : nil
+        let interruptedAt = hadContinuation ? player.currentTimeSeconds() : nil
         stopInternal()
         if hadContinuation {
             finish(StreamingPlaybackResult(finished: false, interruptedAt: interruptedAt))
@@ -193,9 +191,5 @@ public final class PCMStreamingAudioPlayer {
         self.continuation = nil
         streamTask = nil
         continuation?.resume(returning: result)
-    }
-
-    private func currentTimeSeconds() -> Double? {
-        player.currentTimeSeconds()
     }
 }

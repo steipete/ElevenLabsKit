@@ -4,29 +4,15 @@ public enum TalkTTSValidation: Sendable {
 
     /// Resolves a speed value from an explicit multiplier or words-per-minute.
     public static func resolveSpeed(speed: Double?, rateWPM: Int?) -> Double? {
-        if let rateWPM, rateWPM > 0 {
-            let resolved = Double(rateWPM) / 175.0
-            if resolved < 0.7 || resolved > 1.2 {
-                return nil
-            }
-            return resolved
-        }
-        if let speed {
-            if speed < 0.7 || speed > 1.2 {
-                return nil
-            }
-            return speed
-        }
-        return nil
+        let resolved = if let rateWPM, rateWPM > 0 { Double(rateWPM) / 175.0 } else { speed }
+        guard let resolved else { return nil }
+        return resolved < 0.7 || resolved > 1.2 ? nil : resolved
     }
 
-    /// Clamps a 0–1 unit value.
+    /// Returns nil for values outside 0–1.
     public static func validatedUnit(_ value: Double?) -> Double? {
         guard let value else { return nil }
-        if value < 0 || value > 1 {
-            return nil
-        }
-        return value
+        return value < 0 || value > 1 ? nil : value
     }
 
     /// Validates stability based on model semantics.
@@ -41,19 +27,12 @@ public enum TalkTTSValidation: Sendable {
 
     /// Validates a seed within UInt32 bounds.
     public static func validatedSeed(_ value: Int?) -> UInt32? {
-        guard let value else { return nil }
-        if value < 0 || value > 4_294_967_295 {
-            return nil
-        }
-        return UInt32(value)
+        value.flatMap(UInt32.init(exactly:))
     }
 
     /// Validates streaming latency tier in range 0–4.
     public static func validatedLatencyTier(_ value: Int?) -> Int? {
-        guard let value else { return nil }
-        if value < 0 || value > 4 {
-            return nil
-        }
+        guard let value, (0...4).contains(value) else { return nil }
         return value
     }
 

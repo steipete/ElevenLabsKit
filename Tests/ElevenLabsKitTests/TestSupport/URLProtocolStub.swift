@@ -1,85 +1,56 @@
 import Foundation
+import os
 
-private final class URLProtocolStubStorage: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stubs: [URLProtocolStub.Stub] = []
-    private var requestObserver: ((URLRequest) -> Void)?
-
-    func setStubs(_ newValue: [URLProtocolStub.Stub]) {
-        lock.lock()
-        stubs = newValue
-        lock.unlock()
+final class URLProtocolStub: URLProtocol {
+    enum Stub: Sendable {
+        case http(Int, Data, type: String = "audio/mpeg", retryAfter: String? = nil)
+        case failure(URLError.Code)
     }
 
-    func popStub() -> URLProtocolStub.Stub? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !stubs.isEmpty else { return nil }
-        return stubs.removeFirst()
+    private struct State {
+        var stubs: ArraySlice<Stub>
+        var requests: [URLRequest] = []
     }
 
-    func setRequestObserver(_ newValue: ((URLRequest) -> Void)?) {
-        lock.lock()
-        requestObserver = newValue
-        lock.unlock()
+    private static let state = OSAllocatedUnfairLock(initialState: State(stubs: []))
+
+    static var requests: [URLRequest] {
+        state.withLock { $0.requests }
     }
 
-    func getRequestObserver() -> ((URLRequest) -> Void)? {
-        lock.lock()
-        defer { lock.unlock() }
-        return requestObserver
-    }
-}
-
-class URLProtocolStub: URLProtocol {
-    struct Stub {
-        var response: HTTPURLResponse?
-        var dataChunks: [Data]
-        var error: Error?
-    }
-
-    private static let storage = URLProtocolStubStorage()
-
-    static func setStubs(_ stubs: [Stub]) {
-        storage.setStubs(stubs)
-    }
-
-    static func setRequestObserver(_ observer: ((URLRequest) -> Void)?) {
-        storage.setRequestObserver(observer)
-    }
-
-    static func makeSession() -> URLSession {
+    static func session(_ stubs: [Stub]) -> URLSession {
+        state.withLock { $0 = State(stubs: stubs[...]) }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [URLProtocolStub.self]
         return URLSession(configuration: config)
     }
 
-    override class func canInit(with _: URLRequest) -> Bool {
-        true
-    }
+    override static func canInit(with _: URLRequest) -> Bool { true }
 
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
-        request
-    }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.storage.getRequestObserver()?(request)
-
-        guard let stub = Self.storage.popStub() else {
-            client?.urlProtocol(self, didFailWithError: NSError(domain: "URLProtocolStub", code: 1))
-            return
+        let stub = Self.state.withLock { [request] state in
+            state.requests.append(request)
+            return state.stubs.popFirst()
         }
-
-        if let response = stub.response {
+        switch stub {
+        case let .http(status, data, type, retryAfter):
+            var headers = ["Content-Type": type]
+            headers["Retry-After"] = retryAfter
+            guard let url = request.url,
+                  let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)
+            else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        }
-        for chunk in stub.dataChunks {
-            client?.urlProtocol(self, didLoad: chunk)
-        }
-        if let error = stub.error {
-            client?.urlProtocol(self, didFailWithError: error)
-        } else {
+            client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
+        case let .failure(code):
+            client?.urlProtocol(self, didFailWithError: URLError(code))
+        case nil:
+            client?.urlProtocol(self, didFailWithError: NSError(domain: "URLProtocolStub", code: 1))
         }
     }
 

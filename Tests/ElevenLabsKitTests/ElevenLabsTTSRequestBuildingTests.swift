@@ -2,49 +2,23 @@
 import Foundation
 import Testing
 
-final class ElevenLabsTTSRequestBuildingTests {
-    @Test func `synthesis URL puts output format in query`() throws {
-        let baseURL = try #require(URL(string: "https://example.com"))
-        let url = ElevenLabsTTSClient.synthesisURL(
-            baseUrl: baseURL,
-            voiceId: "voice",
-            outputFormat: "pcm_44100",
-            streaming: false,
-            latencyTier: nil
-        )
-
-        #expect(url.absoluteString == "https://example.com/v1/text-to-speech/voice?output_format=pcm_44100")
+struct ElevenLabsTTSRequestBuildingTests {
+    @Test func `empty options only send text`() {
+        let payload = ElevenLabsTTSClient.buildPayload(.init(text: "hello", modelId: " ", outputFormat: "pcm_44100", latencyTier: 2))
+        #expect(payload as? [String: String] == ["text": "hello"])
     }
 
-    @Test func `build synthesize request sets accept header from output format`() throws {
-        let url = try #require(URL(string: "https://example.com"))
-        let body = Data([0x01, 0x02, 0x03])
-
-        let pcm = ElevenLabsTTSClient.buildSynthesizeRequest(
-            url: url,
-            apiKey: "k",
-            body: body,
-            timeoutSeconds: 1,
-            outputFormat: "pcm_44100"
+    @Test func `voice settings stay nested and preserve false and zero values`() throws {
+        let request = ElevenLabsTTSRequest(
+            text: "hello", modelId: " eleven_v3 ", speed: 1, stability: 0.5, similarity: 0,
+            style: 0.25, speakerBoost: false, seed: .max, normalize: "auto", language: "fr"
         )
-        #expect(pcm.value(forHTTPHeaderField: "Accept") == "audio/pcm")
-
-        let mp3 = ElevenLabsTTSClient.buildSynthesizeRequest(
-            url: url,
-            apiKey: "k",
-            body: body,
-            timeoutSeconds: 1,
-            outputFormat: "mp3_44100_128"
-        )
-        #expect(mp3.value(forHTTPHeaderField: "Accept") == "audio/mpeg")
-
-        let fallback = ElevenLabsTTSClient.buildSynthesizeRequest(
-            url: url,
-            apiKey: "k",
-            body: body,
-            timeoutSeconds: 1,
-            outputFormat: nil
-        )
-        #expect(fallback.value(forHTTPHeaderField: "Accept") == "audio/mpeg")
+        let payload = ElevenLabsTTSClient.buildPayload(request)
+        let expected: [String: Any] = [
+            "text": "hello", "model_id": "eleven_v3", "seed": UInt32.max,
+            "apply_text_normalization": "auto", "language_code": "fr",
+            "voice_settings": ["speed": 1, "stability": 0.5, "similarity_boost": 0, "style": 0.25, "use_speaker_boost": false]
+        ]
+        #expect(try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys) == JSONSerialization.data(withJSONObject: expected, options: .sortedKeys))
     }
 }

@@ -308,6 +308,23 @@ private struct ContentView: View {
         }
     }
 
+    private func makeRequest(outputFormat normalizedOutput: String) -> ElevenLabsTTSRequest {
+        ElevenLabsTTSRequest(
+            text: text,
+            modelId: modelId,
+            outputFormat: normalizedOutput,
+            speed: TalkTTSValidation.resolveSpeed(speed: parse(speedText), rateWPM: nil),
+            stability: TalkTTSValidation.validatedStability(parse(stabilityText), modelId: modelId),
+            similarity: TalkTTSValidation.validatedUnit(parse(similarityText)),
+            style: TalkTTSValidation.validatedUnit(parse(styleText)),
+            speakerBoost: speakerBoost,
+            seed: parse(seedText),
+            normalize: normalizeOption.requestValue,
+            language: ElevenLabsTTSClient.validatedLanguage(languageText),
+            latencyTier: TalkTTSValidation.validatedLatencyTier(parse(latencyTierText))
+        )
+    }
+
     private func streamAndPlay() async {
         isWorking = true
         status = "Streaming…"
@@ -319,43 +336,33 @@ private struct ContentView: View {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let normalizedOutput = ElevenLabsTTSClient.validatedOutputFormat(outputFormat) ?? outputFormat.trimmingCharacters(in: .whitespacesAndNewlines)
-        let request = ElevenLabsTTSRequest(
-            text: text,
-            modelId: modelId,
-            outputFormat: normalizedOutput,
-            speed: TalkTTSValidation.resolveSpeed(speed: parseDouble(speedText), rateWPM: nil),
-            stability: TalkTTSValidation.validatedStability(parseDouble(stabilityText), modelId: modelId),
-            similarity: TalkTTSValidation.validatedUnit(parseDouble(similarityText)),
-            style: TalkTTSValidation.validatedUnit(parseDouble(styleText)),
-            speakerBoost: speakerBoost,
-            seed: parseUInt32(seedText),
-            normalize: normalizeOption.requestValue,
-            language: ElevenLabsTTSClient.validatedLanguage(languageText),
-            latencyTier: TalkTTSValidation.validatedLatencyTier(parseInt(latencyTierText))
-        )
+        let normalizedOutput = outputFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = makeRequest(outputFormat: normalizedOutput)
 
         let client = ElevenLabsTTSClient(apiKey: apiKey)
         let stream = client.streamSynthesize(voiceId: voiceId, request: request)
 
         do {
-            var iterator = stream.makeAsyncIterator()
-            guard let firstChunk = try await iterator.next() else {
+            guard let firstChunk = try await stream.first(where: { @Sendable _ in true }) else {
                 status = "No audio returned"
                 return
             }
             streamTTFBSeconds = seconds(from: clock, since: start)
 
             let detected = AudioPayloadKind.detect(from: firstChunk, requestedOutput: normalizedOutput)
-            let replayStream = makeReplayStream(
-                iterator: iterator,
-                firstChunk: firstChunk,
-                onStreamFinished: { [clock, start] in
-                    Task { @MainActor in
-                        streamDownloadSeconds = seconds(from: clock, since: start)
+            let replayStream = AsyncThrowingStream<Data, Error> { continuation in
+                let download = Task { @MainActor in
+                    defer { streamDownloadSeconds = seconds(from: clock, since: start) }
+                    do {
+                        continuation.yield(firstChunk)
+                        for try await chunk in stream { continuation.yield(chunk) }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
                     }
                 }
-            )
+                continuation.onTermination = { _ in download.cancel() }
+            }
 
             switch detected {
             case .wav:
@@ -391,21 +398,8 @@ private struct ContentView: View {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let normalizedOutput = ElevenLabsTTSClient.validatedOutputFormat(outputFormat) ?? outputFormat.trimmingCharacters(in: .whitespacesAndNewlines)
-        let request = ElevenLabsTTSRequest(
-            text: text,
-            modelId: modelId,
-            outputFormat: normalizedOutput,
-            speed: TalkTTSValidation.resolveSpeed(speed: parseDouble(speedText), rateWPM: nil),
-            stability: TalkTTSValidation.validatedStability(parseDouble(stabilityText), modelId: modelId),
-            similarity: TalkTTSValidation.validatedUnit(parseDouble(similarityText)),
-            style: TalkTTSValidation.validatedUnit(parseDouble(styleText)),
-            speakerBoost: speakerBoost,
-            seed: parseUInt32(seedText),
-            normalize: normalizeOption.requestValue,
-            language: ElevenLabsTTSClient.validatedLanguage(languageText),
-            latencyTier: TalkTTSValidation.validatedLatencyTier(parseInt(latencyTierText))
-        )
+        let normalizedOutput = outputFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = makeRequest(outputFormat: normalizedOutput)
 
         do {
             let client = ElevenLabsTTSClient(apiKey: apiKey)
@@ -473,22 +467,8 @@ private struct ContentView: View {
         status = "Error: \(message)"
     }
 
-    private func parseDouble(_ text: String) -> Double? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false else { return nil }
-        return Double(trimmed)
-    }
-
-    private func parseInt(_ text: String) -> Int? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false else { return nil }
-        return Int(trimmed)
-    }
-
-    private func parseUInt32(_ text: String) -> UInt32? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false, let value = UInt32(trimmed) else { return nil }
-        return value
+    private func parse<Value: LosslessStringConvertible>(_ text: String) -> Value? {
+        Value(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 
@@ -512,38 +492,6 @@ private enum NormalizeOption: String, CaseIterable, Identifiable {
     }
 
     var requestValue: String? {
-        switch self {
-        case .defaultOption: nil
-        case .auto: "auto"
-        case .on: "on"
-        case .off: "off"
-        }
+        self == .defaultOption ? nil : rawValue
     }
-}
-
-private func makeReplayStream(
-    iterator: AsyncThrowingStream<Data, Error>.Iterator,
-    firstChunk: Data,
-    onStreamFinished: (@Sendable () -> Void)? = nil
-) -> AsyncThrowingStream<Data, Error> {
-    AsyncThrowingStream { continuation in
-        let sendableIterator = UnsafeSendableIterator(iterator: iterator)
-        Task {
-            var iterator = sendableIterator.iterator
-            defer { onStreamFinished?() }
-            do {
-                continuation.yield(firstChunk)
-                while let chunk = try await iterator.next() {
-                    continuation.yield(chunk)
-                }
-                continuation.finish()
-            } catch {
-                continuation.finish(throwing: error)
-            }
-        }
-    }
-}
-
-private struct UnsafeSendableIterator: @unchecked Sendable {
-    var iterator: AsyncThrowingStream<Data, Error>.Iterator
 }
