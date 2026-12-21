@@ -49,6 +49,7 @@ public final class StreamingAudioPlayer: NSObject {
         }
         if self.playback === playback {
             self.playback = nil
+            streamTask?.cancel()
             streamTask = nil
         }
         return result

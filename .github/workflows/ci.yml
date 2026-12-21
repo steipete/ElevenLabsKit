@@ -38,5 +38,7 @@ jobs:
         run: (cd Examples/ElevenLabsKitExample && swift build -Xswiftc -warnings-as-errors)
       - name: Swift build CLI example
         run: (cd Examples/ElevenLabsKitCLI && swift build -Xswiftc -warnings-as-errors)
+      - name: CLI audio export tests
+        run: swift test --package-path Examples/ElevenLabsKitCLI -Xswiftc -warnings-as-errors
       - name: CLI argument checks
         run: ./scripts/check-cli.sh

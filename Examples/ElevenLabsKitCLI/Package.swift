@@ -16,6 +16,7 @@ let package = Package(
             dependencies: [
                 .product(name: "ElevenLabsKit", package: "ElevenLabsKit")
             ]
-        )
+        ),
+        .testTarget(name: "ElevenLabsKitCLITests", dependencies: ["ElevenLabsKitCLI"])
     ]
 )

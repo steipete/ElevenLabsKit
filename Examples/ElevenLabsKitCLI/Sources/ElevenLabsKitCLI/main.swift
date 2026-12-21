@@ -1,5 +1,5 @@
 import AVFoundation
-import ElevenLabsKit
+@_spi(Examples) import ElevenLabsKit
 import Foundation
 
 @main
@@ -283,11 +283,6 @@ private func formatSeconds(_ value: Double?) -> String {
     return String(format: "%.2fs", value)
 }
 
-private func writeFile(data: Data, path: String) throws {
-    let url = URL(fileURLWithPath: path)
-    try data.write(to: url, options: [.atomic])
-}
-
 private struct PlaybackOptions {
     let voiceId: String
     let play: Bool
@@ -306,33 +301,26 @@ private func fetchAndMaybePlay(
     let data = try await client.synthesize(voiceId: options.voiceId, request: request)
     let requestSeconds = seconds(from: clock, since: start)
     if let outputPath = options.outputPath {
-        try writeFile(data: data, path: outputPath)
+        try FileSink.save(data, path: outputPath, format: request.outputFormat)
     }
     guard options.play else { return }
 
     let normalizedOutput = ElevenLabsTTSClient.validatedOutputFormat(request.outputFormat)
         ?? request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines)
         ?? ""
-    let detected = AudioKind.detect(from: data, requestedOutput: normalizedOutput)
+    let detected = AudioPayloadKind.detect(from: data, requestedOutput: normalizedOutput)
 
     switch detected {
-    case .pcm:
-        guard let sampleRate = TalkTTSValidation.pcmSampleRate(from: normalizedOutput) else {
-            throw CLIError("Invalid PCM output format.")
-        }
+    case .pcm, .unknown:
+        let rate = TalkTTSValidation.pcmSampleRate(from: normalizedOutput)
+        if detected == .pcm, rate == nil { throw CLIError("Invalid PCM output format.") }
         let stream = AsyncThrowingStream<Data, Error> { cont in
             cont.yield(data)
             cont.finish()
         }
-        _ = await PCMStreamingAudioPlayer.shared.play(stream: stream, sampleRate: sampleRate)
+        try await playAudioStream(stream, pcmRate: rate)
     case .wav, .mp3:
         try await playWithAVAudioPlayer(data)
-    case .unknown:
-        let stream = AsyncThrowingStream<Data, Error> { cont in
-            cont.yield(data)
-            cont.finish()
-        }
-        _ = await StreamingAudioPlayer.shared.play(stream: stream)
     }
 
     if options.metrics {
@@ -349,288 +337,172 @@ private func streamAndMaybePlay(
 ) async throws {
     let clock = ContinuousClock()
     let start = clock.now
-    let streamMetrics = options.metrics ? StreamMetrics() : nil
-
     let stream = client.streamSynthesize(voiceId: options.voiceId, request: request)
-    let outputSink = try options.outputPath.map { try FileSink(path: $0) }
+    let format = request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    // All iterators of an AsyncThrowingStream consume the same queue.
+    let first = try await stream.first { _ in true }
+    let ttfb = first.map { _ in seconds(from: clock, since: start) }
+    let kind = first.map { AudioPayloadKind.detect(from: $0, requestedOutput: format) }
+    let isPCM = kind == .pcm
+    let rate = isPCM ? TalkTTSValidation.pcmSampleRate(from: format) : nil
+    if options.play {
+        guard first != nil else { throw CLIError("No audio returned.") }
+        if isPCM, rate == nil { throw CLIError("Invalid PCM output format.") }
+    }
 
-    if options.play == false {
-        try await drain(stream: stream, sink: outputSink, metrics: streamMetrics, start: start, clock: clock)
-        if let streamMetrics {
-            let snapshot = await streamMetrics.snapshot()
-            printStreamMetrics(snapshot)
+    let audio = AsyncThrowingStream<Data, Error>.makeStream()
+    let downloadTask = Task {
+        do {
+            let sink = try options.outputPath.map { try FileSink(path: $0, format: format) }
+            var bytes = 0
+            func consume(_ chunk: Data) throws {
+                try sink?.write(chunk)
+                if options.play { audio.continuation.yield(chunk) }
+                bytes += chunk.count
+            }
+            do {
+                if let first { try consume(first) }
+                for try await chunk in stream { try consume(chunk) }
+            } catch {
+                try sink?.close()
+                throw error
+            }
+            try sink?.close()
+            audio.continuation.finish()
+            return (bytes, seconds(from: clock, since: start))
+        } catch {
+            audio.continuation.finish(throwing: error)
+            throw error
         }
-        return
     }
 
-    var iterator = stream.makeAsyncIterator()
-    guard let firstChunk = try await iterator.next() else {
-        throw CLIError("No audio returned.")
-    }
-    if let streamMetrics {
-        await streamMetrics.setTTFB(seconds(from: clock, since: start))
-    }
-
-    let normalizedOutput = ElevenLabsTTSClient.validatedOutputFormat(request.outputFormat)
-        ?? request.outputFormat?.trimmingCharacters(in: .whitespacesAndNewlines)
-        ?? ""
-    let detected = AudioKind.detect(from: firstChunk, requestedOutput: normalizedOutput)
-
-    let onChunk: (@Sendable (Int) async -> Void)?
-    let onStreamFinished: (@Sendable () async -> Void)?
-    if let streamMetrics {
-        onChunk = { bytes in await streamMetrics.addBytes(bytes) }
-        onStreamFinished = { await streamMetrics.setDownload(seconds(from: clock, since: start)) }
-    } else {
-        onChunk = nil
-        onStreamFinished = nil
-    }
-
-    let replayStream = makeReplayStream(
-        iterator: iterator,
-        firstChunk: firstChunk,
-        stripWavHeader: detected == .wav,
-        sink: outputSink,
-        onChunk: onChunk,
-        onStreamFinished: onStreamFinished
-    )
-
-    switch detected {
-    case .pcm, .wav:
-        guard let sampleRate = TalkTTSValidation.pcmSampleRate(from: normalizedOutput) else {
-            throw CLIError("Invalid PCM output format.")
+    if options.play {
+        do {
+            if kind == .wav {
+                let data = try await audio.stream.reduce(into: Data()) { $0.append($1) }
+                try await playWithAVAudioPlayer(data)
+            } else {
+                try await playAudioStream(audio.stream, pcmRate: rate)
+            }
+        } catch {
+            if options.outputPath == nil { downloadTask.cancel() }
+            _ = try await downloadTask.value
+            throw error
         }
-        _ = await PCMStreamingAudioPlayer.shared.play(stream: replayStream, sampleRate: sampleRate)
-    case .mp3, .unknown:
-        _ = await StreamingAudioPlayer.shared.play(stream: replayStream)
     }
-
-    if let streamMetrics {
-        await streamMetrics.setPlayback(seconds(from: clock, since: start))
-        let snapshot = await streamMetrics.snapshot()
-        printStreamMetrics(snapshot)
+    let (bytes, download) = try await downloadTask.value
+    if options.metrics {
+        let played = options.play ? seconds(from: clock, since: start) : nil
+        let message = "stream_ttfb=\(formatSeconds(ttfb)) stream_download=\(formatSeconds(download)) stream_playback=\(formatSeconds(played)) bytes=\(bytes)"
+        fputs("\(message)\n", stderr)
     }
 }
 
-private func drain(
-    stream: AsyncThrowingStream<Data, Error>,
-    sink: FileSink?,
-    metrics: StreamMetrics?,
-    start: ContinuousClock.Instant,
-    clock: ContinuousClock
-) async throws {
-    var didSetTTFB = false
-    for try await chunk in stream {
-        if let sink {
-            await sink.write(chunk)
-        }
-        if let metrics {
-            await metrics.addBytes(chunk.count)
-        }
-        if didSetTTFB == false, let metrics {
-            didSetTTFB = true
-            await metrics.setTTFB(seconds(from: clock, since: start))
-        }
+func playAudioStream(_ stream: AsyncThrowingStream<Data, Error>, pcmRate: Double?) async throws {
+    let result: StreamingPlaybackResult = if let pcmRate {
+        await PCMStreamingAudioPlayer.shared.play(stream: stream, sampleRate: pcmRate)
+    } else {
+        await StreamingAudioPlayer.shared.play(stream: stream)
     }
-    if let sink {
-        await sink.close()
-    }
-    if let metrics {
-        await metrics.setDownload(seconds(from: clock, since: start))
-    }
+    guard result.finished else { throw CLIError("Audio playback failed.") }
 }
 
 private func playWithAVAudioPlayer(_ data: Data) async throws {
     let player = try AVAudioPlayer(data: data)
-    player.play()
+    guard player.play() else { throw CLIError("Audio playback failed.") }
     while player.isPlaying {
         try await Task.sleep(nanoseconds: 100_000_000)
     }
 }
 
-private enum AudioKind: String {
-    case wav
-    case mp3
-    case pcm
-    case unknown
-
-    static func detect(from data: Data, requestedOutput: String) -> AudioKind {
-        if data.count >= 12,
-           data.prefix(4) == Data([0x52, 0x49, 0x46, 0x46]),
-           data.dropFirst(8).prefix(4) == Data([0x57, 0x41, 0x56, 0x45])
-        {
-            return .wav
-        }
-
-        if data.count >= 3, data.prefix(3) == Data([0x49, 0x44, 0x33]) {
-            return .mp3
-        }
-
-        if data.count >= 2 {
-            let bytes = [UInt8](data.prefix(2))
-            if bytes[0] == 0xFF, (bytes[1] & 0xE0) == 0xE0 {
-                return .mp3
-            }
-        }
-
-        if requestedOutput.lowercased().hasPrefix("pcm_") {
-            return .pcm
-        }
-
-        return .unknown
-    }
-}
-
-private func makeReplayStream(
-    iterator: AsyncThrowingStream<Data, Error>.Iterator,
-    firstChunk: Data,
-    stripWavHeader: Bool,
-    sink: FileSink?,
-    onChunk: (@Sendable (Int) async -> Void)? = nil,
-    onStreamFinished: (@Sendable () async -> Void)? = nil
-) -> AsyncThrowingStream<Data, Error> {
-    AsyncThrowingStream { continuation in
-        let sendableIterator = UnsafeSendableIterator(iterator: iterator)
-        Task {
-            var iterator = sendableIterator.iterator
-            var headerBuffer = Data()
-            var headerStripped = stripWavHeader == false
-
-            func drainHeaderIfPossible() {
-                guard headerStripped == false, headerBuffer.count >= 44 else { return }
-                let remainder = headerBuffer.dropFirst(44)
-                if remainder.isEmpty == false {
-                    continuation.yield(Data(remainder))
-                }
-                headerBuffer.removeAll(keepingCapacity: true)
-                headerStripped = true
-            }
-
-            do {
-                if let sink {
-                    await sink.write(firstChunk)
-                }
-                if let onChunk {
-                    await onChunk(firstChunk.count)
-                }
-
-                if stripWavHeader {
-                    headerBuffer.append(firstChunk)
-                    drainHeaderIfPossible()
-                } else {
-                    continuation.yield(firstChunk)
-                }
-
-                while let chunk = try await iterator.next() {
-                    if let sink {
-                        await sink.write(chunk)
-                    }
-                    if let onChunk {
-                        await onChunk(chunk.count)
-                    }
-
-                    if stripWavHeader, headerStripped == false {
-                        headerBuffer.append(chunk)
-                        drainHeaderIfPossible()
-                        continue
-                    }
-                    continuation.yield(chunk)
-                }
-
-                if headerStripped == false, headerBuffer.isEmpty == false {
-                    continuation.yield(headerBuffer)
-                }
-                if let onStreamFinished {
-                    await onStreamFinished()
-                }
-                if let sink {
-                    await sink.close()
-                }
-                continuation.finish()
-            } catch {
-                if let onStreamFinished {
-                    await onStreamFinished()
-                }
-                if let sink {
-                    await sink.close()
-                }
-                continuation.finish(throwing: error)
-            }
-        }
-    }
-}
-
-private struct UnsafeSendableIterator: @unchecked Sendable {
-    var iterator: AsyncThrowingStream<Data, Error>.Iterator
-}
-
-private actor StreamMetrics {
-    private var bytes: Int = 0
-    private var ttfbSeconds: Double?
-    private var downloadSeconds: Double?
-    private var playbackSeconds: Double?
-
-    func addBytes(_ value: Int) {
-        bytes += value
-    }
-
-    func setTTFB(_ value: Double) {
-        if ttfbSeconds == nil {
-            ttfbSeconds = value
-        }
-    }
-
-    func setDownload(_ value: Double) {
-        downloadSeconds = value
-    }
-
-    func setPlayback(_ value: Double) {
-        playbackSeconds = value
-    }
-
-    func snapshot() -> StreamMetricsSnapshot {
-        StreamMetricsSnapshot(
-            bytes: bytes,
-            ttfbSeconds: ttfbSeconds,
-            downloadSeconds: downloadSeconds,
-            playbackSeconds: playbackSeconds
-        )
-    }
-}
-
-private struct StreamMetricsSnapshot {
-    let bytes: Int
-    let ttfbSeconds: Double?
-    let downloadSeconds: Double?
-    let playbackSeconds: Double?
-}
-
-private func printStreamMetrics(_ metrics: StreamMetricsSnapshot) {
-    let ttfb = formatSeconds(metrics.ttfbSeconds)
-    let download = formatSeconds(metrics.downloadSeconds)
-    let playback = formatSeconds(metrics.playbackSeconds)
-    let message = "stream_ttfb=\(ttfb) stream_download=\(download) stream_playback=\(playback) bytes=\(metrics.bytes)"
-    fputs("\(message)\n", stderr)
-}
-
-private actor FileSink {
+final class FileSink {
+    private static let incompleteSample = CLIError("PCM data ends with an incomplete 16-bit sample.")
     private let handle: FileHandle
+    private var sampleRate: UInt32?
+    private var prefix = Data()
+    private var pcmBytes: Int?
 
-    init(path: String) throws {
+    private static func wavRate(path: String, format: String?) throws -> UInt32? {
+        guard path.lowercased().hasSuffix(".wav"), let rate = TalkTTSValidation.pcmSampleRate(from: format) else { return nil }
+        guard let value = UInt32(exactly: rate), value <= UInt32.max / 2 else { throw CLIError("Invalid PCM output format.") }
+        return value
+    }
+
+    private static func header(rate: UInt32, size: Int) throws -> Data {
+        guard size.isMultiple(of: 2) else { throw incompleteSample }
+        guard size <= Int(UInt32.max) - 36 else { throw CLIError("Audio exceeds the WAV size limit.") }
+        var data = Data("RIFF".utf8)
+        func append(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(UInt32(size + 36))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        append(16)
+        data.append(contentsOf: [1, 0, 1, 0]) // PCM, mono
+        append(rate)
+        append(rate * 2)
+        data.append(contentsOf: [2, 0, 16, 0]) // Two bytes per frame, 16 bits per sample
+        data.append(contentsOf: "data".utf8)
+        append(UInt32(size))
+        return data
+    }
+
+    static func save(_ data: Data, path: String, format: String?) throws {
         let url = URL(fileURLWithPath: path)
-        if FileManager.default.fileExists(atPath: url.path) == false {
+        if let rate = try wavRate(path: path, format: format),
+           AudioPayloadKind.detect(from: data, requestedOutput: "pcm_") == .pcm
+        {
+            try (header(rate: rate, size: data.count) + data).write(to: url, options: .atomic)
+        } else {
+            try data.write(to: url, options: .atomic)
+        }
+    }
+
+    init(path: String, format: String?) throws {
+        self.sampleRate = try Self.wavRate(path: path, format: format)
+        let url = URL(fileURLWithPath: path)
+        if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
         self.handle = try FileHandle(forWritingTo: url)
         try handle.truncate(atOffset: 0)
     }
 
-    func write(_ data: Data) {
-        try? handle.write(contentsOf: data)
+    func write(_ data: Data) throws {
+        if sampleRate != nil, pcmBytes == nil {
+            prefix.append(data)
+            if prefix.count >= 12 { try writePrefix() }
+        } else {
+            try handle.write(contentsOf: data)
+            pcmBytes? += data.count
+        }
     }
 
-    func close() {
-        try? handle.close()
+    private func writePrefix() throws {
+        guard let sampleRate else { return }
+        if AudioPayloadKind.detect(from: prefix, requestedOutput: "pcm_") == .pcm {
+            try handle.write(contentsOf: Self.header(rate: sampleRate, size: 0))
+            pcmBytes = prefix.count
+        } else {
+            self.sampleRate = nil
+        }
+        try handle.write(contentsOf: prefix)
+        prefix.removeAll()
+    }
+
+    func close() throws {
+        if pcmBytes == nil { try writePrefix() }
+        if let sampleRate, let pcmBytes {
+            let completeBytes = pcmBytes - pcmBytes % 2
+            let header = try Self.header(rate: sampleRate, size: completeBytes)
+            if completeBytes != pcmBytes {
+                try handle.truncate(atOffset: UInt64(header.count + completeBytes))
+            }
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: header)
+        }
+        try handle.close()
+        if let pcmBytes, !pcmBytes.isMultiple(of: 2) { throw Self.incompleteSample }
     }
 }
 

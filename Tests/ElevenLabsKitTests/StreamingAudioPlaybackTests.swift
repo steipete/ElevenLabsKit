@@ -4,313 +4,166 @@ import Foundation
 import OSLog
 import Testing
 
-@Suite(.serialized) final class StreamingAudioPlaybackTests {
-    private final class Flag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = false
-        func set() {
-            lock.lock(); value = true; lock.unlock()
-        }
+final class QueueBuffers: @unchecked Sendable {
+    private var buffers: [AudioQueueBufferRef] = []
 
-        func get() -> Bool {
-            lock.lock(); defer { lock.unlock() }; return value
-        }
+    func allocate(_ size: UInt32) -> AudioQueueBufferRef {
+        let buffer = UnsafeMutablePointer<AudioQueueBuffer>.allocate(capacity: 1)
+        buffer.initialize(to: AudioQueueBuffer(
+            mAudioDataBytesCapacity: size,
+            mAudioData: .allocate(byteCount: Int(size), alignment: 1),
+            mAudioDataByteSize: 0,
+            mUserData: nil,
+            mPacketDescriptionCapacity: 0,
+            mPacketDescriptions: nil,
+            mPacketDescriptionCount: 0
+        ))
+        buffers.append(buffer)
+        return buffer
     }
 
-    private final class BufferStore: @unchecked Sendable {
-        var buffers: [AudioQueueBufferRef] = []
-        var audioData: [UnsafeMutableRawPointer] = []
-
-        func makeBuffer(byteCapacity: UInt32) -> AudioQueueBufferRef {
-            let buffer = UnsafeMutablePointer<AudioQueueBuffer>.allocate(capacity: 1)
-            let data = UnsafeMutableRawPointer.allocate(byteCount: Int(byteCapacity), alignment: 1)
-            buffer.initialize(to: AudioQueueBuffer(
-                mAudioDataBytesCapacity: byteCapacity,
-                mAudioData: data,
-                mAudioDataByteSize: 0,
-                mUserData: nil,
-                mPacketDescriptionCapacity: 0,
-                mPacketDescriptions: nil,
-                mPacketDescriptionCount: 0
-            ))
-            buffers.append(buffer)
-            audioData.append(data)
-            return buffer
+    deinit {
+        for buffer in buffers {
+            buffer.pointee.mAudioData.deallocate()
+            buffer.deinitialize(count: 1)
+            buffer.deallocate()
         }
     }
+}
 
-    @Test func `start open failure closes stream`() {
-        let closeCalled = Flag()
+private final class QueueProbe: @unchecked Sendable {
+    private let buffers = QueueBuffers()
+    private let lock = NSLock()
+    private var packets: [UInt8] = []
+    private var first: AudioQueueBufferRef?
+    let started = DispatchSemaphore(value: 0)
+    let stopped = DispatchSemaphore(value: 0)
+    let disposed = DispatchSemaphore(value: 0)
+    let closed = DispatchSemaphore(value: 0)
+    let exhausted = DispatchSemaphore(value: 0)
 
-        let audio = AudioToolboxClient(
-            fileStreamOpen: { _, _, _, _, outStream in
-                outStream.pointee = OpaquePointer(bitPattern: 0x1)
-                return -1
-            },
-            fileStreamParseBytes: { _, _, _, _ in noErr },
-            fileStreamGetPropertyInfo: { _, _, _, _ in noErr },
-            fileStreamGetProperty: { _, _, _, _ in noErr },
-            fileStreamClose: { _ in closeCalled.set(); return noErr },
-            queueNewOutput: { _, _, _, _, _, _, _ in noErr },
-            queueAddPropertyListener: { _, _, _, _ in noErr },
-            queueAllocateBuffer: { _, _, outBuffer in
-                outBuffer.pointee = nil
-                return noErr
-            },
-            queueEnqueueBuffer: { _, _, _, _ in noErr },
-            queueStart: { _, _ in noErr },
-            queueStop: { _, _ in noErr },
-            queueDispose: { _, _ in noErr },
-            queueSetProperty: { _, _, _, _ in noErr },
-            queueGetCurrentTime: { _, _, _, _ in noErr },
-            queueGetProperty: { _, _, _, _ in noErr }
-        )
+    var enqueued: [UInt8] { lock.withLock { packets } }
+    var firstBuffer: AudioQueueBufferRef? { lock.withLock { first } }
 
-        let playback = StreamingAudioPlayback(
-            logger: Logger(subsystem: "test", category: "stream"),
-            audio: audio,
-            scheduleParseWork: { $0() }
-        )
-        playback.start()
-        #expect(closeCalled.get())
-    }
-
-    @Test func `append parse error stops and teardowns`() {
-        let stopCalled = Flag()
-        let disposeCalled = Flag()
-        let closeCalled = Flag()
-
-        let buffers = BufferStore()
-
-        let audio = AudioToolboxClient(
-            fileStreamOpen: { _, _, _, _, outStream in
-                outStream.pointee = OpaquePointer(bitPattern: 0x1)
-                return noErr
-            },
-            fileStreamParseBytes: { _, _, _, _ in -50 },
-            fileStreamGetPropertyInfo: { _, _, outSize, outWritable in
-                outSize.pointee = 0
-                outWritable.pointee = false
-                return noErr
-            },
-            fileStreamGetProperty: { _, _, _, _ in noErr },
-            fileStreamClose: { _ in closeCalled.set(); return noErr },
-            queueNewOutput: { _, _, _, _, _, _, outQueue in
-                outQueue.pointee = OpaquePointer(bitPattern: 0x2)
-                return noErr
-            },
-            queueAddPropertyListener: { _, _, _, _ in noErr },
-            queueAllocateBuffer: { _, size, outBuffer in
-                outBuffer.pointee = buffers.makeBuffer(byteCapacity: size)
-                return noErr
-            },
-            queueEnqueueBuffer: { _, _, _, _ in noErr },
-            queueStart: { _, _ in noErr },
-            queueStop: { _, _ in stopCalled.set(); return noErr },
-            queueDispose: { _, _ in disposeCalled.set(); return noErr },
-            queueSetProperty: { _, _, _, _ in noErr },
-            queueGetCurrentTime: { _, _, _, _ in noErr },
-            queueGetProperty: { _, _, _, _ in noErr }
-        )
-
-        let playback = StreamingAudioPlayback(
-            logger: Logger(subsystem: "test", category: "stream"),
-            audio: audio,
-            scheduleParseWork: { $0() }
-        )
-        playback.start()
-
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
-
-        playback.append(Data([0x00, 0x01, 0x02]))
-        #expect(stopCalled.get())
-        #expect(disposeCalled.get())
-        #expect(closeCalled.get())
-    }
-
-    @Test func `handle packets then finish input enqueues and starts`() {
-        let enqueueCalled = Flag()
-        let startCalled = Flag()
-        let stopCalled = Flag()
-
-        let buffers = BufferStore()
-
-        let audio = AudioToolboxClient(
-            fileStreamOpen: { _, _, _, _, outStream in
-                outStream.pointee = OpaquePointer(bitPattern: 0x1)
-                return noErr
-            },
-            fileStreamParseBytes: { _, _, _, _ in noErr },
-            fileStreamGetPropertyInfo: { _, _, outSize, outWritable in
-                outSize.pointee = 0
-                outWritable.pointee = false
-                return noErr
-            },
-            fileStreamGetProperty: { _, _, _, _ in noErr },
-            fileStreamClose: { _ in noErr },
-            queueNewOutput: { _, _, _, _, _, _, outQueue in
-                outQueue.pointee = OpaquePointer(bitPattern: 0x2)
-                return noErr
-            },
-            queueAddPropertyListener: { _, _, _, _ in noErr },
-            queueAllocateBuffer: { _, size, outBuffer in
-                outBuffer.pointee = buffers.makeBuffer(byteCapacity: size)
-                return noErr
-            },
-            queueEnqueueBuffer: { _, _, _, _ in enqueueCalled.set(); return noErr },
-            queueStart: { _, _ in startCalled.set(); return noErr },
-            queueStop: { _, _ in stopCalled.set(); return noErr },
-            queueDispose: { _, _ in noErr },
-            queueSetProperty: { _, _, _, _ in noErr },
-            queueGetCurrentTime: { _, _, _, _ in noErr },
-            queueGetProperty: { _, _, _, _ in noErr }
-        )
-
-        let playback = StreamingAudioPlayback(
-            logger: Logger(subsystem: "test", category: "stream"),
-            audio: audio,
-            scheduleParseWork: { $0() }
-        )
-        playback.start()
-
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
-
-        let bytes = [UInt8](repeating: 0x11, count: 10)
-        bytes.withUnsafeBytes { raw in
-            playback.handlePackets(
-                numberBytes: UInt32(raw.count),
-                numberPackets: 2,
-                inputData: raw.baseAddress!,
-                packetDescriptions: nil
-            )
+    func audio() -> AudioToolboxClient {
+        var audio = AudioToolboxClient.live
+        audio.fileStreamOpen = { _, _, _, _, stream in stream.pointee = OpaquePointer(bitPattern: 1); return noErr }
+        audio.fileStreamClose = { _ in self.closed.signal(); return noErr }
+        audio.fileStreamGetPropertyInfo = { _, _, _, _ in -1 }
+        audio.queueNewOutput = { _, _, _, _, _, _, queue in queue.pointee = OpaquePointer(bitPattern: 2); return noErr }
+        audio.queueAddPropertyListener = { _, _, _, _ in noErr }
+        audio.queueAllocateBuffer = { _, size, buffer in buffer.pointee = self.buffers.allocate(size); return noErr }
+        audio.queueEnqueueBuffer = { _, buffer, _, _ in
+            self.lock.withLock {
+                if self.first == nil { self.first = buffer }
+                self.packets.append(buffer.pointee.mAudioData.load(as: UInt8.self))
+                if self.packets.count == 3 { self.exhausted.signal() }
+            }
+            return noErr
         }
+        audio.queueStart = { _, _ in self.started.signal(); return noErr }
+        audio.queueStop = { _, _ in self.stopped.signal(); return noErr }
+        audio.queueDispose = { _, _ in self.disposed.signal(); return noErr }
+        audio.queueGetCurrentTime = { _, _, timestamp, _ in timestamp.pointee.mSampleTime = .nan; return noErr }
+        return audio
+    }
+}
 
-        playback.finishInput()
-        #expect(enqueueCalled.get())
-        #expect(startCalled.get())
-        #expect(stopCalled.get())
+private func playback(_ audio: AudioToolboxClient) -> StreamingAudioPlayback {
+    let playback = StreamingAudioPlayback(logger: Logger(), audio: audio, scheduleParseWork: { $0() })
+    playback.start()
+    var format = AudioStreamBasicDescription()
+    format.mSampleRate = 44100
+    playback.setupQueueIfNeeded(format)
+    return playback
+}
+
+private func sendPacket(_ value: UInt8, to playback: StreamingAudioPlayback) {
+    Data(repeating: value, count: 32768).withUnsafeBytes { bytes in
+        guard let base = bytes.baseAddress else { return }
+        playback.handlePackets(numberBytes: UInt32(bytes.count), numberPackets: 1, inputData: base, packetDescriptions: nil)
+    }
+}
+
+struct StreamingAudioPlaybackTests {
+    @Test func `open failure closes the stream`() {
+        let probe = QueueProbe()
+        var audio = probe.audio()
+        audio.fileStreamOpen = { _, _, _, _, stream in stream.pointee = OpaquePointer(bitPattern: 1); return -1 }
+        StreamingAudioPlayback(logger: Logger(), audio: audio, scheduleParseWork: { $0() }).start()
+        #expect(probe.closed.wait(timeout: .now()) == .success)
     }
 
-    @Test func `finish unblocks pending buffer waiters`() {
+    @Test func `parse error stops and disposes the queue`() {
+        let probe = QueueProbe()
+        var audio = probe.audio()
+        audio.fileStreamParseBytes = { _, _, _, _ in -50 }
+        let player = playback(audio)
+        player.append(Data([0]))
+        #expect(probe.stopped.wait(timeout: .now()) == .success)
+        #expect(probe.disposed.wait(timeout: .now()) == .success)
+        #expect(probe.closed.wait(timeout: .now()) == .success)
+    }
+
+    @Test func `finish flushes the last buffer and starts the queue`() {
+        let probe = QueueProbe()
+        let player = playback(probe.audio())
+        sendPacket(1, to: player)
+        player.finishInput()
+        #expect(probe.enqueued == [1])
+        #expect(probe.started.wait(timeout: .now()) == .success)
+        #expect(probe.stopped.wait(timeout: .now()) == .success)
+    }
+
+    @Test func `stop ignores nonnumeric sample time`() {
+        let probe = QueueProbe()
+        let player = playback(probe.audio())
+        #expect(player.stop(immediate: true) == nil)
+        #expect(probe.stopped.wait(timeout: .now()) == .success)
+    }
+
+    enum Failure: CaseIterable { case allocation, enqueue, start, listener, drain }
+
+    @Test(arguments: Failure.allCases)
+    func `queue failure finishes without a return callback`(_ failure: Failure) {
+        let probe = QueueProbe()
+        var audio = probe.audio()
+        switch failure {
+        case .allocation: audio.queueAllocateBuffer = { _, _, _ in -50 }
+        case .enqueue: audio.queueEnqueueBuffer = { _, _, _, _ in -50 }
+        case .start: audio.queueStart = { _, _ in -50 }
+        case .listener: audio.queueAddPropertyListener = { _, _, _, _ in -50 }
+        case .drain: audio.queueStop = { _, _ in -50 }
+        }
+        let player = playback(audio)
+        sendPacket(1, to: player)
+        player.finishInput()
+        #expect(probe.disposed.wait(timeout: .now()) == .success)
+        #expect(probe.closed.wait(timeout: .now()) == .success)
+        #expect(probe.disposed.wait(timeout: .now()) == .timedOut)
+    }
+
+    @Test(arguments: [true, false])
+    func `fourth packet waits for a returned buffer or finish`(returnBuffer: Bool) throws {
+        let probe = QueueProbe()
+        let player = playback(probe.audio())
         let done = DispatchSemaphore(value: 0)
-
-        let audio = AudioToolboxClient(
-            fileStreamOpen: { _, _, _, _, outStream in
-                outStream.pointee = OpaquePointer(bitPattern: 0x1)
-                return noErr
-            },
-            fileStreamParseBytes: { _, _, _, _ in noErr },
-            fileStreamGetPropertyInfo: { _, _, outSize, outWritable in
-                outSize.pointee = 0
-                outWritable.pointee = false
-                return noErr
-            },
-            fileStreamGetProperty: { _, _, _, _ in noErr },
-            fileStreamClose: { _ in noErr },
-            queueNewOutput: { _, _, _, _, _, _, outQueue in
-                outQueue.pointee = OpaquePointer(bitPattern: 0x2)
-                return noErr
-            },
-            queueAddPropertyListener: { _, _, _, _ in noErr },
-            queueAllocateBuffer: { _, _, _ in noErr },
-            queueEnqueueBuffer: { _, _, _, _ in noErr },
-            queueStart: { _, _ in noErr },
-            queueStop: { _, _ in noErr },
-            queueDispose: { _, _ in noErr },
-            queueSetProperty: { _, _, _, _ in noErr },
-            queueGetCurrentTime: { _, _, _, _ in noErr },
-            queueGetProperty: { _, _, _, _ in noErr }
-        )
-
-        let playback = StreamingAudioPlayback(
-            logger: Logger(subsystem: "test", category: "stream"),
-            audio: audio,
-            scheduleParseWork: { $0() }
-        )
-
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
-
-        let bytes = [UInt8](repeating: 0x11, count: 16)
-        bytes.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for _ in 0..<3 {
-                playback.handlePackets(
-                    numberBytes: UInt32(raw.count),
-                    numberPackets: 1,
-                    inputData: base,
-                    packetDescriptions: nil
-                )
-            }
-        }
-
         DispatchQueue.global().async {
-            bytes.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                playback.handlePackets(
-                    numberBytes: UInt32(raw.count),
-                    numberPackets: 1,
-                    inputData: base,
-                    packetDescriptions: nil
-                )
-            }
+            for value: UInt8 in 1...4 { sendPacket(value, to: player) }
             done.signal()
         }
-
-        Thread.sleep(forTimeInterval: 0.05)
-        playback.finish(StreamingPlaybackResult(finished: false, interruptedAt: nil))
-
-        let result = done.wait(timeout: .now() + 1)
-        #expect(result == .success)
-    }
-
-    @Test func `stop returns nil when sample time is na N`() {
-        let stopCalled = Flag()
-
-        let audio = AudioToolboxClient(
-            fileStreamOpen: { _, _, _, _, outStream in
-                outStream.pointee = OpaquePointer(bitPattern: 0x1)
-                return noErr
-            },
-            fileStreamParseBytes: { _, _, _, _ in noErr },
-            fileStreamGetPropertyInfo: { _, _, _, _ in noErr },
-            fileStreamGetProperty: { _, _, _, _ in noErr },
-            fileStreamClose: { _ in noErr },
-            queueNewOutput: { _, _, _, _, _, _, outQueue in
-                outQueue.pointee = OpaquePointer(bitPattern: 0x2)
-                return noErr
-            },
-            queueAddPropertyListener: { _, _, _, _ in noErr },
-            queueAllocateBuffer: { _, _, _ in noErr },
-            queueEnqueueBuffer: { _, _, _, _ in noErr },
-            queueStart: { _, _ in noErr },
-            queueStop: { _, _ in stopCalled.set(); return noErr },
-            queueDispose: { _, _ in noErr },
-            queueSetProperty: { _, _, _, _ in noErr },
-            queueGetCurrentTime: { _, _, outTimeStamp, _ in
-                outTimeStamp.pointee.mSampleTime = .nan
-                return noErr
-            },
-            queueGetProperty: { _, _, _, _ in noErr }
-        )
-
-        let playback = StreamingAudioPlayback(
-            logger: Logger(subsystem: "test", category: "stream"),
-            audio: audio,
-            scheduleParseWork: { $0() }
-        )
-
-        var format = AudioStreamBasicDescription()
-        format.mSampleRate = 44100
-        playback.setupQueueIfNeeded(format)
-
-        let interruptedAt = playback.stop(immediate: true)
-        #expect(interruptedAt == nil)
-        #expect(stopCalled.get())
+        defer { player.finish(.init(finished: false, interruptedAt: nil)) }
+        try #require(probe.exhausted.wait(timeout: .now() + 2) == .success)
+        #expect(done.wait(timeout: .now() + 0.05) == .timedOut)
+        if returnBuffer {
+            let queue = try #require(OpaquePointer(bitPattern: 2))
+            let buffer = try #require(probe.firstBuffer)
+            outputCallbackProc(inUserData: Unmanaged.passUnretained(player).toOpaque(), inAQ: queue, inBuffer: buffer)
+        } else {
+            player.finish(.init(finished: false, interruptedAt: nil))
+        }
+        try #require(done.wait(timeout: .now() + 2) == .success)
+        player.finishInput()
+        #expect(probe.enqueued == (returnBuffer ? [1, 2, 3, 4] : [1, 2, 3]))
     }
 }

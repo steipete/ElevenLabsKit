@@ -126,28 +126,33 @@ public final class PCMStreamingAudioPlayer {
             }
         }
 
-        pendingBuffers += 1
-        let scheduledPlayer = player
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await beforeSchedulingBuffer()
-            guard playbackGeneration == generation else { return }
-            await scheduledPlayer.scheduleBuffer(buffer)
-            guard playbackGeneration == generation else { return }
-            pendingBuffers = max(0, pendingBuffers - 1)
-            if inputFinished, pendingBuffers == 0 {
-                finish(StreamingPlaybackResult(finished: true, interruptedAt: nil))
+        await beforeSchedulingBuffer()
+        guard playbackGeneration == generation else { return }
+
+        let needsStart = !player.isPlaying
+        if needsStart {
+            do {
+                try startEngine(engine)
+            } catch {
+                fail(error)
+                return
             }
         }
 
-        if !player.isPlaying {
-            do {
-                try startEngine(engine)
-                player.play()
-            } catch {
-                logger.error("pcm engine start failed: \(error.localizedDescription, privacy: .public)")
-                fail(error)
+        // A consumed buffer can still be waiting for the output device.
+        pendingBuffers += 1
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] callback in
+            guard callback == .dataPlayedBack else { return }
+            Task { @MainActor [weak self] in
+                guard let self, playbackGeneration == generation else { return }
+                pendingBuffers -= 1
+                if inputFinished, pendingBuffers == 0 {
+                    finish(StreamingPlaybackResult(finished: true, interruptedAt: nil))
+                }
             }
+        }
+        if needsStart {
+            player.play()
         }
     }
 
