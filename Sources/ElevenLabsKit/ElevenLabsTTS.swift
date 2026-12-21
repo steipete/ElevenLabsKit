@@ -313,8 +313,7 @@ public struct ElevenLabsTTSClient: Sendable {
     /// Validates a supported output format string.
     public static func validatedOutputFormat(_ value: String?) -> String? {
         let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard trimmed.hasPrefix("mp3_") || trimmed.hasPrefix("pcm_") else { return nil }
+        guard !trimmed.isEmpty, trimmed.hasPrefix("mp3_") || trimmed.hasPrefix("pcm_") else { return nil }
         return trimmed
     }
 

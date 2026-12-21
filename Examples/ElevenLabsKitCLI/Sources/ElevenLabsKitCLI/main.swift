@@ -497,8 +497,7 @@ private func makeReplayStream(
             var headerStripped = stripWavHeader == false
 
             func drainHeaderIfPossible() {
-                guard headerStripped == false else { return }
-                guard headerBuffer.count >= 44 else { return }
+                guard headerStripped == false, headerBuffer.count >= 44 else { return }
                 let remainder = headerBuffer.dropFirst(44)
                 if remainder.isEmpty == false {
                     continuation.yield(Data(remainder))
