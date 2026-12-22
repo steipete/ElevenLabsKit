@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-22
+
+**Highlights:** A blank voice override now stops synthesis before the CLI can send your text to ElevenLabs with the wrong voice (#21).
+
 - Reject blank discovery filters, model and format selections, CLI option values and voice overrides before contacting ElevenLabs. Missing values no longer consume the next flag or select a fallback voice.
 
 ## 0.2.0 — 2026-12-21

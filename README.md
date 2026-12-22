@@ -10,7 +10,7 @@ ElevenLabsKit is a Swift 6.3 library for single-voice text to speech on iOS 17+ 
 
 ## Start here
 
-Add [the package](https://github.com/steipete/ElevenLabsKit.git) in Xcode under **File → Add Package Dependencies**, select version `0.2.0`, and link the `ElevenLabsKit` product. Never embed a production API key in a distributed app.
+Add [the package](https://github.com/steipete/ElevenLabsKit.git) in Xcode under **File → Add Package Dependencies**, select version `0.2.1`, and link the `ElevenLabsKit` product. Never embed a production API key in a distributed app.
 
 This command-line Swift example reads `ELEVENLABS_API_KEY` from the environment, selects an account voice and writes a WAV file.
 
