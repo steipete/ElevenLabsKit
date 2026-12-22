@@ -87,6 +87,7 @@ private struct CLIArguments {
     static func parse() throws -> CLIArguments {
         var args = CommandLine.arguments.dropFirst()
         var parsed = CLIArguments()
+        var warnLatency = false
         if let first = args.first, first == "voices" || first == "speak" {
             parsed.command = first == "voices" ? .voices : .speak
             args.removeFirst()
@@ -94,8 +95,12 @@ private struct CLIArguments {
 
         while let arg = args.popFirst() {
             switch arg {
+            case "--":
+                parsed.textParts.append(contentsOf: args)
+                args.removeAll()
             case "-h", "--help":
                 parsed.showHelp = true
+                return parsed
             case "--api-key":
                 parsed.apiKey = try requireValue(&args, flag: arg)
             case "-v", "--voice":
@@ -109,7 +114,7 @@ private struct CLIArguments {
                 guard let tier = Int(value), (0...4).contains(tier) else {
                     throw CLIError("--latency-tier must be an integer from 0 to 4.")
                 }
-                fputs("warning: --latency-tier is deprecated and ignored.\n", stderr)
+                warnLatency = true
             case "--stream":
                 parsed.stream = true
             case "--no-stream":
@@ -131,12 +136,21 @@ private struct CLIArguments {
                 }
                 parsed.limit = limit
             default:
+                if let separator = arg.firstIndex(of: "=") {
+                    let flag = String(arg[..<separator])
+                    if valueFlags.contains(flag) {
+                        throw CLIError("Pass a separate value for \(flag).")
+                    }
+                }
                 parsed.textParts.append(arg)
             }
         }
 
+        if warnLatency { fputs("warning: --latency-tier is deprecated and ignored.\n", stderr) }
         if parsed.voiceId == "?" {
             parsed.command = .voices
+        } else if parsed.command == .speak, parsed.voiceId == nil {
+            parsed.voiceId = try CLISecrets.voiceIdFromEnvironment()
         }
 
         return parsed
@@ -151,6 +165,7 @@ private struct CLIArguments {
           ElevenLabsKitCLI voices [options]
 
         Options:
+          --                     Treat remaining arguments as speech text
           --api-key <key>        API key (default: ELEVENLABS_API_KEY env)
           -v, --voice <id>       Voice ID (or ? to list voices)
           --model-id <id>        Model ID (default: service choice)
@@ -180,10 +195,12 @@ private enum CLISecrets {
             ?? env("ELEVEN_API_KEY")
     }
 
-    static func voiceIdFromEnvironment() -> String? {
-        env("ELEVENLABS_VOICE_ID")
-            ?? env("SAG_VOICE_ID")
-            ?? env("XI_VOICE_ID")
+    static func voiceIdFromEnvironment() throws -> String? {
+        for name in ["ELEVENLABS_VOICE_ID", "SAG_VOICE_ID", "XI_VOICE_ID"] where ProcessInfo.processInfo.environment[name] != nil {
+            guard let id = env(name) else { throw CLIError("Missing value for \(name).") }
+            return id
+        }
+        return nil
     }
 
     private static func env(_ name: String) -> String? {
@@ -206,11 +223,8 @@ private func resolveText(from args: CLIArguments) throws -> String {
 }
 
 private func resolveVoiceId(args: CLIArguments, client: ElevenLabsTTSClient) async throws -> String {
-    if let voiceId = args.voiceId, voiceId.isEmpty == false {
+    if let voiceId = args.voiceId {
         return voiceId
-    }
-    if let envVoice = CLISecrets.voiceIdFromEnvironment() {
-        return envVoice
     }
     let voices = try await client.listVoices()
     guard let first = voices.first else { throw CLIError("No voices available.") }
@@ -474,8 +488,16 @@ private struct CLIError: LocalizedError {
     }
 }
 
+private let valueFlags: Set<String> = [
+    "--voice", "-v", "--search", "--limit", "--api-key", "--output", "-o", "--model-id", "--format", "--latency-tier"
+]
+
 private func requireValue(_ args: inout ArraySlice<String>, flag: String) throws -> String {
-    guard let value = args.popFirst() else {
+    guard let value = args.popFirst(),
+          !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          !valueFlags.contains(String(value.prefix { $0 != "=" })),
+          !["--", "--metrics", "--stream", "--no-stream", "--play", "--no-play", "--help", "-h"].contains(value)
+    else {
         throw CLIError("Missing value for \(flag).")
     }
     return value

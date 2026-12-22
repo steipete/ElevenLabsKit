@@ -45,7 +45,7 @@ try audio.write(to: URL(fileURLWithPath: "speech.wav"))
 | `pronunciationDictionaries(cursor:pageSize:filters:)` | Dictionary IDs and latest versions. Continue with `nextCursor`. |
 | `audioEffectsCatalog()` | Available filter, environment and background noise IDs |
 
-All arguments with defaults can be omitted. Page sizes range from 1 through 100. Supply additional documented filters as `URLQueryItem` values using wire names. Repeat items for lists such as `language` on v2. The client also accepts a custom `baseUrl`, `urlSession`, `requestTimeoutSeconds` (45), `listVoicesTimeoutSeconds` (15 for discovery) and retry `sleep` function.
+Omit optional searches, page tokens and cursors with `nil`. Explicit searches, tokens, cursors and additional filter names and values must be nonblank. Page sizes range from 1 through 100. Supply additional documented filters as `URLQueryItem` values using wire names. Repeat items for lists such as `language` on v2. The client also accepts a custom `baseUrl`, `urlSession`, `requestTimeoutSeconds` (45), `listVoicesTimeoutSeconds` (15 for discovery) and retry `sleep` function.
 
 ## Synthesis
 
@@ -53,7 +53,7 @@ All arguments with defaults can be omitted. Page sizes range from 1 through 100.
 
 ### Models and settings
 
-Model IDs are strings. Omit `modelId` for the service default, currently `eleven_multilingual_v2`. The [catalog](https://elevenlabs.io/docs/overview/models) and [changelog](https://elevenlabs.io/docs/changelog) give these limits as of December 21, 2026.
+Model IDs and output formats must be nonblank when supplied. Omit `modelId` for the service default, currently `eleven_multilingual_v2`. The [catalog](https://elevenlabs.io/docs/overview/models) and [changelog](https://elevenlabs.io/docs/changelog) give these limits as of December 21, 2026.
 
 | HTTP model | Characters per request | Settings |
 | --- | ---: | --- |
@@ -132,7 +132,7 @@ swift run ElevenLabsKitCLI --no-play -o speech.mp3 "Hello"
 swift run ElevenLabsKitCLI --no-stream --model-id eleven_v4 --format wav_24000 --no-play --metrics -o speech.wav "Hello"
 ```
 
-`[speak]` takes positional text or UTF-8 stdin. `voices` and `--voice '?'` list names and IDs. `--search` filters them locally by name or ID. `--limit` accepts nonnegative integers.
+`[speak]` takes positional text or UTF-8 stdin. `voices` and `--voice '?'` list names and IDs. `--search` filters them locally by name or ID. `--limit` accepts nonnegative integers. Omit options to use defaults. Each value must be a separate, nonblank argument. Use `--` before literal speech text that looks like flags. Unset unused voice environment variables. A blank voice selection stops synthesis before any request.
 
 | Flag | Behavior |
 | --- | --- |

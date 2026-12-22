@@ -3,6 +3,32 @@ import Foundation
 import Testing
 
 extension ElevenLabsTTSClientNetworkingTests {
+    @Test(arguments: ["", " \t\n"])
+    func `blank selectors`(_ blank: String) async throws {
+        let api = try client()
+        let filter = URLQueryItem(name: "language", value: blank)
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.searchVoices(search: blank) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.searchVoices(nextPageToken: blank) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.sharedVoices(search: blank) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.pronunciationDictionaries(cursor: blank) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.searchVoices(filters: [filter]) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.sharedVoices(filters: [filter]) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) {
+            try await api.pronunciationDictionaries(filters: [.init(name: "owner_id", value: nil)])
+        }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.voice(voiceId: blank) }
+        await #expect(throws: ElevenLabsInvalidRequest.self) { try await api.voiceSettings(voiceId: blank) }
+        #expect(URLProtocolStub.requests.isEmpty)
+
+        let speech = ElevenLabsTTSRequest(text: "Hi")
+        #expect(throws: ElevenLabsInvalidRequest.self) { try api.synthesisRequest(blank, speech) }
+        #expect(throws: ElevenLabsInvalidRequest.self) { try api.socketRequest(blank, speech, .init()) }
+        for request in [ElevenLabsTTSRequest(text: "Hi", modelId: blank), .init(text: "Hi", outputFormat: blank)] {
+            #expect(throws: ElevenLabsInvalidRequest.self) { try api.synthesisRequest("v", request) }
+            #expect(throws: ElevenLabsInvalidRequest.self) { try api.socketRequest("v", request, .init()) }
+        }
+    }
+
     @Test func `paginated voice catalog`() async throws {
         let one = #"{"voices":[{"voice_id":"A","labels":{"use_case":"reading"}}],"has_more":true,"next_page_token":"page=+/2","total_count":1}"#
         let two = #"{"voices":[{"voice_id":"B"}],"has_more":false}"#

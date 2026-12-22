@@ -170,10 +170,16 @@ public extension ElevenLabsTTSClient {
 
     private func pageQuery(_ size: Int, _ filters: [URLQueryItem]) throws -> [URLQueryItem] {
         guard (1...100).contains(size) else { throw ElevenLabsInvalidRequest("Page size must be 1...100.") }
+        guard filters.allSatisfy({ $0.name.trimmed != nil && $0.value != nil }) else {
+            throw ElevenLabsInvalidRequest("Each filter requires a name and value.")
+        }
         return filters + [.init(name: "page_size", value: String(size))]
     }
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = [], snakeCase: Bool = true) async throws -> T {
+        for item in query where item.value != nil && item.value?.trimmed == nil {
+            throw ElevenLabsInvalidRequest("Missing value for \(item.name).")
+        }
         var request = httpRequest(path, query: query)
         request.timeoutInterval = listVoicesTimeoutSeconds
         let data = try await fetch(request, audio: false)
