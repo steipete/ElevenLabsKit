@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject blank discovery filters, model and format selections, CLI option values and voice overrides before contacting ElevenLabs. Missing values no longer consume the next flag or select a fallback voice.
+
 ## 0.2.0 — 2026-12-21
 
 **Highlights:** Stream text to ElevenLabs over WebSocket as it arrives, generate timestamped speech over HTTP, and search voices with the v2 API (#18, #19).

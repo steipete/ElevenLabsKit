@@ -172,6 +172,8 @@ extension ElevenLabsTTSRequest {
     }
 
     private func validateOptions() throws {
+        if modelId != nil, model == nil { throw ElevenLabsInvalidRequest("Missing model ID.") }
+        if outputFormat != nil, format == nil { throw ElevenLabsInvalidRequest("Missing output format.") }
         if let speed, TalkTTSValidation.resolveSpeed(speed: speed, rateWPM: nil) == nil {
             throw ElevenLabsInvalidRequest("Speed must be 0.7...1.2.")
         }
